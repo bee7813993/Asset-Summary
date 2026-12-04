@@ -99,7 +99,9 @@ from ..importers.tx_service import (
     recompute_for_securities,
     remap_tx_preview,
 )
+from ..core import demo_data
 from . import auth as as_auth
+from . import demo
 
 ZERO = Decimal("0")
 _TWO_DP = Decimal("0.01")
@@ -989,11 +991,21 @@ def _app_path(request: Request) -> str:
 
 
 def create_app(db_path: str = "data/assets.db") -> FastAPI:
-    store = Store(db_path)
+    # デモ利用者のリクエスト中だけ接続先がデモ用 DB に切り替わる（web/demo.py）。
+    # 切替の無いリクエスト・起動処理・別スレッドでは本物の DB を使う。
+    store = demo.ScopedStore(db_path)
+
+    # デモ用アカウントがあるときだけ、サンプル入りの DB を用意する。
+    demo_store: Store | None = None
+    if demo.demo_emails():
+        demo_store = Store(demo.demo_db_path(db_path))
+        if demo_data.seed_if_empty(demo_store):
+            log.info("デモ用のサンプルデータを作成しました: %s", demo_store.db_path)
 
     # MF PDF 受信フォルダの監視スレッド。lifespan で起動・停止する
     # （TestClient を with なしで使うテストでは起動しない）。
-    inbox_watcher = InboxWatcher(store, db_path)
+    # 取込先は常に本物の DB（切替の効かない専用の Store を渡す）。
+    inbox_watcher = InboxWatcher(Store(db_path), db_path)
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
@@ -1087,9 +1099,18 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
                 or any(p.startswith(prefix) for prefix in _open_paths)
             ):
                 return await call_next(request)
-            if not request.session.get("user"):
+            user = request.session.get("user")
+            if not user:
                 # ミドルウェアでは HTTPException を投げられないので直接応答
                 return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+            if demo.is_demo_email(user.get("email")):
+                if demo_store is None:  # 起動後に設定が変わった等。本物は見せない
+                    return JSONResponse(
+                        {"detail": "デモ用の DB がありません"}, status_code=403
+                    )
+                # ここで立てた文脈は call_next が起こすエンドポイント側へ引き継がれる
+                with demo.use_store(demo_store):
+                    return await call_next(request)
             return await call_next(request)
 
         # SessionMiddleware は「後から」追加する — Starlette は後に追加した
@@ -2620,12 +2641,19 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
 
     @app.get("/api/import/inbox")
     def api_import_inbox_status() -> dict[str, Any]:
+        if demo.active():
+            # 受信フォルダは本物の DB の取込口。ファイル名も取込結果も見せない
+            return {
+                "enabled": False, "dir": None,
+                "poll_seconds": inbox_watcher.poll_seconds, "running": False,
+                "last_scan_at": None, "events": [],
+            }
         return inbox_watcher.status()
 
     @app.post("/api/import/inbox/scan")
     def api_import_inbox_scan() -> dict[str, Any]:
         """受信フォルダを今すぐスキャンする（安定待ちも省略する）。"""
-        if not inbox_watcher.enabled:
+        if demo.active() or not inbox_watcher.enabled:
             raise HTTPException(status_code=409, detail="受信フォルダは無効です")
         events = inbox_watcher.scan_once(force=True)
         return {"ok": True, "new_events": events, **inbox_watcher.status()}
