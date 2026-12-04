@@ -5911,16 +5911,30 @@ function _userBtn(cls, label, onClick) {
 }
 
 async function _addUser(email, sample) {
-  hideResult("users-result");
+  const btn = document.getElementById("users-add-btn");
+  btn.disabled = true;
+  // サンプルは実際の価格を取りに行くので時間がかかる。待っていることを見せる
+  showResult("users-result", true, t(sample ? "users.addingSample" : "users.adding"));
   try {
     const d = await apiCall("/api/users", "POST", { email, sample });
-    const key = d.reactivated ? "users.restored"
-      : d.sample_added ? "users.addedSample" : "users.added";
-    showResult("users-result", true, t(key, { email: d.user.email }));
+    const skipped = d.sample_skipped || [];
+    let msg;
+    if (d.reactivated) {
+      msg = t("users.restored", { email: d.user.email });
+    } else if (d.sample_added && skipped.length) {
+      msg = t("users.addedSamplePartial", { email: d.user.email, names: skipped.join("、") });
+    } else if (d.sample_added) {
+      msg = t("users.addedSample", { email: d.user.email });
+    } else {
+      msg = t("users.added", { email: d.user.email });
+    }
+    showResult("users-result", true, msg);
     document.getElementById("users-add-email").value = "";
     loadUsers();
   } catch (e) {
     showResult("users-result", false, t("users.addFail", { error: e.message }));
+  } finally {
+    btn.disabled = false;
   }
 }
 

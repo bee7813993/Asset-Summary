@@ -12,7 +12,7 @@ os.environ.setdefault(
 )
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 from itsdangerous import TimestampSigner
 
 import asset_summary.web.app as web_app
-from asset_summary.core import crypto_summary_client, price_history, sample_data
+from asset_summary.core import crypto_summary_client, price_history, price_store, sample_data
 from asset_summary.core.store import Store
 from asset_summary.web import auth as as_auth
 from asset_summary.web import userdb
@@ -47,6 +47,48 @@ def _env(monkeypatch):
     monkeypatch.delenv("CS_USER_SUB", raising=False)
     monkeypatch.delenv("AS_MF_INBOX_DIR", raising=False)
     yield
+
+
+def fake_prices(skip: tuple[str, ...] = ()):
+    """サンプル作成の価格取得の代わり（通信しない）。skip に挙げた参照は取れなかったことにする。"""
+    base = {"toushin": 20000, "yahoo": 1000, "coingecko": 5_000_000, "metal": 15000}
+
+    def load(store, securities, start, end, warn):
+        days = [start + timedelta(days=i) for i in range((end - start).days)]
+        bdays = [d for d in days if d.weekday() < 5]
+        for sec in securities:
+            kind, ref = sec.price_source_type.value, sec.price_source_ref
+            if kind in base and ref not in skip:
+                rows = {d: Decimal(base[kind] + i) for i, d in enumerate(bdays)}
+                price_store.save_daily_prices(store, kind, ref, rows, sec.currency)
+        price_store.save_daily_prices(
+            store, "fx", "USD", {d: Decimal("150") for d in bdays}, "JPY"
+        )
+        months = {date(d.year, d.month, 1) for d in days}
+        price_store.save_daily_prices(
+            store, "re_index", "tokyo:condo",
+            {m: Decimal(100 + i) for i, m in enumerate(sorted(months))}, "JPY",
+        )
+
+    return load
+
+
+@pytest.fixture(autouse=True)
+def _offline(monkeypatch):
+    """サンプル作成と画面の価格取得を、すべて手元で済ませる。"""
+    monkeypatch.setattr(sample_data, "_load_prices", fake_prices())
+    monkeypatch.setattr(
+        web_app, "fetch_spot",
+        lambda store, secs, warn=None: {
+            s.id: Decimal("1000") for s in secs
+            if s.id is not None and s.price_source_status.value in ("linked", "manual")
+        },
+    )
+    monkeypatch.setattr(
+        web_app, "fetch_fx_rates", lambda store, ccys, warn=None: {c: Decimal("150") for c in ccys}
+    )
+    for name in ("ensure_price_history", "ensure_fx_history", "ensure_re_index_history"):
+        monkeypatch.setattr(web_app, name, lambda *a, **k: None)
 
 
 def _login(client: TestClient, email: str, sub: str = "100") -> None:
@@ -243,6 +285,14 @@ def test_purge_only_after_removal_and_deletes_the_db(client, tmp_path):
     assert client.get("/api/users").json()["users"] == []
 
 
+def test_add_reports_holdings_left_out_of_the_sample(client, monkeypatch):
+    monkeypatch.setattr(sample_data, "_load_prices", fake_prices(skip=("bitcoin",)))
+    added = _add(client, sample=True)
+    assert added["sample_added"] is True
+    assert added["sample_skipped"] == ["Bitcoin (BTC)"]
+    assert any("Bitcoin" in w for w in added["warnings"])
+
+
 def test_unknown_user_id_is_404(client):
     _login(client, OWNER)
     assert client.delete("/api/users/999").status_code == 404
@@ -322,10 +372,10 @@ def test_registry_is_not_wal(tmp_path):
 
 def test_seed_only_when_empty(tmp_path):
     store = Store(tmp_path / "d.db")
-    assert sample_data.seed_if_empty(store, today=date(2026, 6, 15)) is True
+    assert sample_data.seed_if_empty(store, today=date(2026, 6, 15)) == (True, [])
     count = len(store.all_snapshots())
     assert count > 0
-    assert sample_data.seed_if_empty(store) is False
+    assert sample_data.seed_if_empty(store) == (False, [])
     assert len(store.all_snapshots()) == count
 
 
@@ -333,6 +383,53 @@ def test_seed_ends_on_given_day(tmp_path):
     store = Store(tmp_path / "d.db")
     sample_data.seed(store, today=date(2026, 6, 15))
     assert store.latest_snapshot_date() == date(2026, 6, 15)
+
+
+def test_seed_links_real_price_sources(tmp_path):
+    """銘柄は価格ソースに結んで入れる（以後もアプリがふだんどおり価格を取る）。"""
+    store = Store(tmp_path / "d.db")
+    sample_data.seed(store, today=date(2026, 6, 15))
+    by_name = {s.name: s for s in store.list_securities()}
+    fund = by_name["eMAXIS Slim 全世界株式（オール・カントリー）"]
+    assert (fund.price_source_type.value, fund.price_source_status.value) == ("toushin", "linked")
+    assert by_name["トヨタ自動車"].price_source_ref == "7203.T"
+    assert by_name["Apple"].currency == "USD"
+    assert by_name["Bitcoin (BTC)"].price_source_ref == "bitcoin"
+    estate = by_name["区分マンション（東京都）"]
+    assert estate.price_source_ref == "re_index:tokyo:condo"
+    classes = {s.asset_class.value for s in by_name.values()}
+    assert {"fund_jp", "bond", "stock_jp", "stock_foreign", "crypto", "metal",
+            "real_estate", "pension", "cash", "point"} <= classes
+
+
+def test_seed_buys_at_the_real_prices(tmp_path):
+    """積立は各月の基準価額で口数が決まり、株はその日の株価が取得単価になる。"""
+    store = Store(tmp_path / "d.db")
+    sample_data.seed(store, today=date(2026, 6, 15))
+    secs = {s.id: s for s in store.list_securities()}
+    lots = {}
+    for snap in store.all_snapshots():
+        lots.setdefault(secs[snap.security_id].name, []).append(snap)
+    fund_lots = sorted(lots["eMAXIS Slim 全世界株式（オール・カントリー）"], key=lambda x: x.as_of_date)
+    assert fund_lots[0].quantity < fund_lots[-1].quantity  # 積み立てで増える
+    first = fund_lots[0]
+    assert first.quantity == (Decimal(1_800_000) * 10000 / first.reported_price).quantize(
+        Decimal("1"), rounding="ROUND_DOWN"
+    )
+    toyota = lots["トヨタ自動車"][0]
+    assert toyota.avg_cost == toyota.reported_price  # 1 年前の株価で買った
+
+
+def test_seed_leaves_out_holdings_without_prices(tmp_path):
+    store = Store(tmp_path / "d.db")
+    warns: list[str] = []
+    skipped = sample_data.seed(
+        store, today=date(2026, 6, 15), warn=warns.append,
+        load_prices=fake_prices(skip=("AAPL",)),
+    )
+    assert skipped == ["Apple"]
+    assert "Apple" not in {s.name for s in store.list_securities()}
+    assert any("Apple" in w for w in warns)
 
 
 def test_sample_screens_are_filled(client):
@@ -344,7 +441,8 @@ def test_sample_screens_are_filled(client):
     assert s["warnings"] == [] and s["unpriced"] == []
     assert s["total_day_change"] is not None
     classes = {h["asset_class"] for h in s["holdings"]}
-    assert {"cash", "stock_jp", "fund_jp", "pension", "point"} <= classes
+    assert {"cash", "stock_jp", "stock_foreign", "fund_jp", "bond", "crypto",
+            "metal", "real_estate", "pension", "point"} <= classes
     h = client.get("/api/portfolio-history?range=1y").json()
     assert len(h["points"]) > 300
     assert h["warnings"] == []

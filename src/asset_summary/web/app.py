@@ -3484,20 +3484,28 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
 
         削除済みの同じメールなら復帰させる（以前の DB がそのまま戻る）。
         サンプルは DB が空のときだけ入れる（復帰した人のデータを上書きしない）。
+        サンプルは実在の銘柄を実際の価格で積み立てたもので、作るときに過去 1 年の
+        価格を取りに行くため数十秒かかることがある。取れなかった銘柄は入れず、
+        sample_skipped と warnings で知らせる。
         """
         reg = _owner_users(request)
         try:
             user, reactivated = reg.add(payload.get("email"), as_auth.owner_email())
         except UserError as e:
             raise _user_error(e) from None
-        sampled = False
+        warnings: list[str] = []
+        sampled, skipped = False, []
         if payload.get("sample"):
-            sampled = sample_data.seed_if_empty(reg.store_for(user["id"]))
+            sampled, skipped = sample_data.seed_if_empty(
+                reg.store_for(user["id"]), warn=warnings.append
+            )
         return {
             "ok": True,
             "user": _ser_user(user),
             "reactivated": reactivated,
             "sample_added": sampled,
+            "sample_skipped": skipped,
+            "warnings": warnings,
         }
 
     @app.delete("/api/users/{user_id}")
