@@ -1,31 +1,34 @@
-"""サンプルデータ（すべて架空の口座・銘柄）。
+"""サンプルデータ（実在の銘柄・実際の価格）。
 
 オーナーがアカウント管理で利用者を追加するとき、「サンプルデータを入れておく」を
 選ぶとその人の DB に入る。画面を見せる・試してもらうためのもの。
 
-MF PDF を取り込んできた人の DB と同じ形で作る: 口座・銘柄の属性と
-スナップショットは取込（importers.matching / service）が書くものに揃える。
+銘柄は実在のもので、ふだんの登録と同じように価格ソースへ結ぶ。投信は投資信託協会、
+株は Yahoo、暗号資産は CoinGecko、金は先物×為替、不動産は国交省の不動産価格指数
+（査定額を起点に指数で延長）。作るときに過去 1 年の実際の価格を取り、その価格で
+積立・買付をしたことにして口数と取得単価を決める。以後はアプリがふだんどおり
+価格を取りに行くので、評価額と推移は実際の相場に沿って動き続ける。
+価格が取れなかった銘柄は入れない（warn で知らせる）。
 
-違うのは価格の持ち方だけ。架空の銘柄はどの価格ソースにも結べないので、
-株・投信は「手動評価」にして日次の価格を daily_prices(source='manual') に置く。
-こうすると通信なしで現在値・前日比・推移がすべて埋まり、未連携の警告も出ない。
+口座名は特定の金融機関を指さない一般名にする。銘柄は広く知られたものから選んで
+いて、誰かの実際の保有を写したものではない。
 
 取込の間隔は、1 年前から先月までは月 1 回（積立・入出金はこの日に起きる）、
 直近 1 週間は毎日（自動取込の運用と同じく、前日比が前日との比較になる）。
-
-乱数の種は固定なので、同じ日に作れば同じデータになる。日付は作った日を
-「今日」として並べる。
+預金・ポイントの増減は乱数（種は固定）。
 """
 
 from __future__ import annotations
 
 import random
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 
 from ..importers.base import make_name_key
 from ..importers.matching import CASH_SECURITY_NAME
+from . import re_index
 from .models import (
     AssetClass,
     HoldingSnapshot,
@@ -36,83 +39,104 @@ from .models import (
 )
 from .store import Store
 
+WarnFn = Callable[[str], None]
+LoadPricesFn = Callable[[Store, list[Security], date, date, WarnFn], None]
+
 _SEED = 20261204
 _MONTHS = 12
 _MONTH_DAYS = 30   # 月次の取込の間隔（日）
 _DAILY_DAYS = 7    # 直近は毎日取り込んだことにする日数
+# 最初の取込日より何日前から価格を取るか（土日・祝日でも直前の値が引けるように）。
+# CoinGecko の無料枠は過去 365 日までなので、12 か月×30 日＋これが 365 を超えないこと。
+_LEAD_DAYS = 4
 
-BANK = "架空ネット銀行"
-BROKER = "架空証券"
-PENSION_ACCOUNT = "年金"  # 取込は年金セクションの口座名を '年金' に固定している
-POINT_ACCOUNT = "架空ポイントクラブ"
+BROKER = "ネット証券"
+BANK = "ネット銀行"
+PENSION_ACCOUNT = "iDeCo"
+CRYPTO_ACCOUNT = "暗号資産取引所"
+METAL_ACCOUNT = "貴金属"
+ESTATE_ACCOUNT = "不動産"
+POINT_ACCOUNT = "共通ポイント"
+
+_ACCOUNT_KINDS = {
+    BROKER: "broker",
+    BANK: "bank",
+    PENSION_ACCOUNT: "pension",
+    CRYPTO_ACCOUNT: "manual",
+    METAL_ACCOUNT: "manual",
+    ESTATE_ACCOUNT: "manual",
+    POINT_ACCOUNT: "point",
+}
 
 
 @dataclass(frozen=True)
-class _Fund:
+class _Holding:
     name: str
-    nav0: float        # 1 年前の基準価額（1 万口あたり）
-    drift: float       # 年率
-    vol: float         # 年率
-    initial_jpy: int   # 1 年前の保有額
-    monthly_jpy: int   # 毎月の積立額
+    account: str
+    asset_class: AssetClass
+    unit: Unit
+    source: PriceSourceType
+    ref: str
+    currency: str = "JPY"
+    divisor: int = 1
+    code: str | None = None
+    # 買い方は「積立」（初回額＋毎月額、円）か「数量を買う」（何回目の月次取込で）。
+    initial_jpy: int = 0
+    monthly_jpy: int = 0
+    quantity: str | None = None
+    bought_at: int = 0
 
 
-@dataclass(frozen=True)
-class _Stock:
-    name: str
-    price0: float
-    drift: float
-    vol: float
-    shares: int
-    cost_ratio: float  # 取得単価 ÷ 買った日の株価
-    bought_at: int     # 何回目の月次取込で買ったか（0 = 1 年前から保有）
-
-
-_FUNDS = (
-    _Fund("架空・全世界株式インデックス", 21800, 0.11, 0.15, 1_800_000, 50_000),
-    _Fund("架空・米国株式インデックス", 27500, 0.13, 0.18, 1_100_000, 30_000),
-    _Fund("架空・国内債券インデックス", 10450, 0.004, 0.02, 500_000, 10_000),
+_HOLDINGS: tuple[_Holding, ...] = (
+    # 投資信託（毎月の積立）
+    _Holding("eMAXIS Slim 全世界株式（オール・カントリー）", BROKER, AssetClass.FUND_JP,
+             Unit.KUCHI, PriceSourceType.TOUSHIN, "JP90C000H1T1:0331418A",
+             divisor=10000, initial_jpy=1_800_000, monthly_jpy=50_000),
+    _Holding("eMAXIS Slim 米国株式（S&P500）", BROKER, AssetClass.FUND_JP,
+             Unit.KUCHI, PriceSourceType.TOUSHIN, "JP90C000GKC6:03311187",
+             divisor=10000, initial_jpy=1_100_000, monthly_jpy=30_000),
+    # 債券（債券インデックスの積立）
+    _Holding("eMAXIS Slim 先進国債券インデックス（除く日本）", BROKER, AssetClass.BOND,
+             Unit.KUCHI, PriceSourceType.TOUSHIN, "JP90C000END3:0331A172",
+             divisor=10000, initial_jpy=500_000, monthly_jpy=10_000),
+    # 国内株式
+    _Holding("トヨタ自動車", BROKER, AssetClass.STOCK_JP, Unit.SHARE,
+             PriceSourceType.YAHOO, "7203.T", code="7203", quantity="100"),
+    _Holding("ソニーグループ", BROKER, AssetClass.STOCK_JP, Unit.SHARE,
+             PriceSourceType.YAHOO, "6758.T", code="6758", quantity="100"),
+    _Holding("三菱UFJフィナンシャル・グループ", BROKER, AssetClass.STOCK_JP, Unit.SHARE,
+             PriceSourceType.YAHOO, "8306.T", code="8306", quantity="300", bought_at=7),
+    # 外国株式（米ドル建て）
+    _Holding("Apple", BROKER, AssetClass.STOCK_FOREIGN, Unit.SHARE,
+             PriceSourceType.YAHOO, "AAPL", currency="USD", quantity="20", bought_at=3),
+    # 暗号資産
+    _Holding("Bitcoin (BTC)", CRYPTO_ACCOUNT, AssetClass.CRYPTO, Unit.UNIT,
+             PriceSourceType.COINGECKO, "bitcoin", quantity="0.05"),
+    _Holding("Ethereum (ETH)", CRYPTO_ACCOUNT, AssetClass.CRYPTO, Unit.UNIT,
+             PriceSourceType.COINGECKO, "ethereum", quantity="0.5"),
+    # 貴金属（1 g あたりの円建て価格）
+    _Holding("金", METAL_ACCOUNT, AssetClass.METAL, Unit.GRAM,
+             PriceSourceType.METAL, "XAU", quantity="50"),
+    # 年金（iDeCo。投信に結んで口数で持つ。取得価額は拠出の総額）
+    _Holding("eMAXIS Slim 先進国株式インデックス（除く日本）", PENSION_ACCOUNT,
+             AssetClass.PENSION, Unit.KUCHI, PriceSourceType.TOUSHIN,
+             "JP90C000ENC5:03319172", divisor=10000,
+             initial_jpy=1_380_000, monthly_jpy=23_000),
 )
 
-_STOCKS = (
-    _Stock("架空商事", 3150, 0.09, 0.24, 100, 0.82, 0),
-    _Stock("架空電機", 1480, 0.05, 0.30, 200, 1.06, 0),
-    _Stock("架空食品", 2760, 0.07, 0.18, 100, 1.0, 7),
-)
+# 不動産: 1 年前の査定額を起点に、国交省の不動産価格指数（東京都・マンション）で延長する
+_ESTATE_NAME = "区分マンション（東京都）"
+_ESTATE_INDEX = re_index.make_ref("tokyo", "condo")
+_ESTATE_APPRAISAL = Decimal(18_000_000)
 
 
-def _business_days(start: date, end: date) -> list[date]:
-    days = []
-    d = start
-    while d <= end:
-        if d.weekday() < 5:
-            days.append(d)
-        d += timedelta(days=1)
-    return days
+def _yen(x: Decimal) -> Decimal:
+    return x.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
 
-def _walk(
-    rng: random.Random, days: list[date], p0: float, drift: float, vol: float
-) -> dict[date, Decimal]:
-    """日次の幾何ブラウン運動（営業日 250 日 / 年）。円単位に丸める。"""
-    dt = 1 / 250
-    out: dict[date, Decimal] = {}
-    p = p0
-    for d in days:
-        out[d] = _yen(p)
-        p *= 1 + drift * dt + vol * (dt ** 0.5) * rng.gauss(0, 1)
-    return out
-
-
-def _price_on(series: dict[date, Decimal], day: date) -> Decimal:
-    """その日以前の直近の営業日の値（取込日が土日に当たる場合）。"""
-    while day not in series:
-        day -= timedelta(days=1)
-    return series[day]
-
-
-def _yen(x: float | Decimal) -> Decimal:
-    return Decimal(str(x)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+def _cents(x: Decimal) -> Decimal:
+    """取引所・先物由来の価格は浮動小数の端数を含むので、表示に使う桁へ丸める。"""
+    return x.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def snapshot_days(today: date) -> tuple[list[date], set[date]]:
@@ -128,171 +152,233 @@ def is_empty(store: Store) -> bool:
     return row is None
 
 
-def seed(store: Store, today: date | None = None) -> None:
-    """空の DB にサンプルデータを書く。"""
-    today = today or date.today()
-    snap_dates, monthly = snapshot_days(today)
-    rng = random.Random(_SEED)
-    # 最初の取込日が土日でも直前の営業日の価格が引けるよう、数日手前から作る
-    days = _business_days(snap_dates[0] - timedelta(days=7), today)
-
-    bank = store.get_or_create_account(BANK, kind="bank", origin="mf")
-    broker = store.get_or_create_account(BROKER, kind="broker", origin="mf")
-    pension_acct = store.get_or_create_account(
-        PENSION_ACCOUNT, kind="pension", origin="mf"
+def _load_prices(
+    store: Store, securities: list[Security], start: date, end: date, warn: WarnFn
+) -> None:
+    """過去の価格を取って store に入れる（ふだんの推移グラフと同じ取得経路）。"""
+    from .price_history import (
+        ensure_fx_history,
+        ensure_price_history,
+        ensure_re_index_history,
     )
-    point_acct = store.get_or_create_account(POINT_ACCOUNT, kind="point", origin="mf")
 
-    def security(
-        name: str,
-        asset_class: AssetClass,
-        unit: Unit,
-        divisor: int = 1,
-        priced: bool = False,
-    ) -> int:
-        return store.create_security(
-            Security(
-                name=name,
-                name_key=make_name_key(name),
-                asset_class=asset_class,
-                unit=unit,
-                price_unit_divisor=divisor,
-                price_source_type=(
-                    PriceSourceType.MANUAL if priced else PriceSourceType.NONE
-                ),
-                price_source_status=(
-                    PriceSourceStatus.MANUAL if priced
-                    else PriceSourceStatus.NOT_REQUIRED
-                ),
-            )
+    ensure_price_history(store, securities, start, end, warn=warn)
+    currencies = {s.currency for s in securities if s.currency != "JPY"}
+    if any(s.price_source_type == PriceSourceType.METAL for s in securities):
+        currencies.add("USD")  # 金は米ドル建ての先物を円に直す
+    ensure_fx_history(store, sorted(currencies), start, end, warn=warn)
+    ensure_re_index_history(store, securities, end, warn=warn)
+
+
+def _price_on(series: dict[str, Decimal], day: date) -> Decimal | None:
+    """その日以前の直近の値。それより前が無ければ、その日以後の最初の値。"""
+    key = day.isoformat()
+    before = [d for d in series if d <= key]
+    if before:
+        return series[max(before)]
+    after = [d for d in series if d > key]
+    return series[min(after)] if after else None
+
+
+def seed(
+    store: Store,
+    today: date | None = None,
+    warn: WarnFn | None = None,
+    load_prices: LoadPricesFn | None = None,
+) -> list[str]:
+    """空の DB にサンプルを書く。価格が取れずに入れなかった銘柄の名前を返す。"""
+    today = today or date.today()
+    w = warn or (lambda _m: None)
+    snap_dates, monthly = snapshot_days(today)
+    month_list = sorted(monthly)
+    start = snap_dates[0] - timedelta(days=_LEAD_DAYS)
+    rng = random.Random(_SEED)
+
+    accounts = {
+        name: store.get_or_create_account(name, kind=kind, origin="mf").id
+        for name, kind in _ACCOUNT_KINDS.items()
+    }
+
+    def create(h: _Holding) -> Security:
+        sec = Security(
+            name=h.name,
+            name_key=make_name_key(h.name),
+            code=h.code,
+            asset_class=h.asset_class,
+            currency=h.currency,
+            unit=h.unit,
+            price_unit_divisor=h.divisor,
+            price_source_type=h.source,
+            price_source_ref=h.ref,
+            price_source_status=PriceSourceStatus.LINKED,
         )
+        return sec.model_copy(update={"id": store.create_security(sec)})
+
+    secs = [(h, create(h)) for h in _HOLDINGS]
+
+    # 不動産は手動評価（査定額）＋指数。査定額を先に入れておくと、指数を取った後に
+    # 他の銘柄と同じく price_series_for_security で日次の評価額が引ける。
+    estate = Security(
+        name=_ESTATE_NAME,
+        name_key=make_name_key(_ESTATE_NAME),
+        asset_class=AssetClass.REAL_ESTATE,
+        unit=Unit.UNIT,
+        price_source_type=PriceSourceType.MANUAL,
+        price_source_ref=_ESTATE_INDEX,
+        price_source_status=PriceSourceStatus.MANUAL,
+    )
+    estate = estate.model_copy(update={"id": store.create_security(estate)})
+    store.upsert_daily_price(
+        "manual", str(estate.id), snap_dates[0].isoformat(), _ESTATE_APPRAISAL
+    )
+
+    (load_prices or _load_prices)(
+        store, [s for _h, s in secs] + [estate], start, today, w
+    )
+    fx_usd, _ = store.get_price_rows("fx", "USD")
 
     snaps: list[HoldingSnapshot] = []
-    prices: list[tuple[str, str, str]] = []
+    skipped: list[str] = []
 
-    def snap(account_id: int, security_id: int, day: date, **kw) -> None:
-        snaps.append(
-            HoldingSnapshot(
-                account_id=account_id,
-                security_id=security_id,
-                as_of_date=day,
-                origin="mf",
-                **kw,
-            )
-        )
+    def snap(account: str, sec_id: int, day: date, **kw) -> None:
+        snaps.append(HoldingSnapshot(
+            account_id=accounts[account], security_id=sec_id, as_of_date=day,
+            origin="mf", **kw,
+        ))
 
-    def keep_prices(security_id: int, series: dict[date, Decimal]) -> None:
-        prices.extend((str(security_id), d.isoformat(), str(p)) for d, p in series.items())
+    for h, sec in secs:
+        series, _ccy = store.price_series_for_security(sec)
+        if not series or (h.currency != "JPY" and not fx_usd):
+            store.delete_security(sec.id)
+            skipped.append(h.name)
+            w(f"サンプル: {h.name} の価格を取得できなかったため入れていません")
+            continue
+        if h.quantity is None:
+            _accumulate(h, sec, series, snap_dates, monthly, snap)
+        else:
+            _buy_once(h, sec, series, fx_usd, snap_dates, month_list, snap)
 
-    # --- 投信: 月次の取込日に積立で口数が増える ---------------------------
-    for f in _FUNDS:
-        sid = security(f.name, AssetClass.FUND_JP, Unit.KUCHI, divisor=10000, priced=True)
-        series = _walk(rng, days, f.nav0, f.drift, f.vol)
-        keep_prices(sid, series)
-        units = Decimal(0)
-        cost = Decimal(0)
-        for d in snap_dates:
-            nav = _price_on(series, d)
-            if d in monthly:
-                buy = f.initial_jpy if units == 0 else f.monthly_jpy
-                units += (Decimal(buy) * 10000 / nav).quantize(Decimal("1"))
-                cost += Decimal(buy)
-            value = _yen(units * nav / 10000)
-            snap(
-                broker.id, sid, d,
-                quantity=units,
-                avg_cost=(cost * 10000 / units).quantize(Decimal("0.01")),
-                reported_price=nav,
-                reported_value_jpy=value,
-                reported_pl_jpy=value - cost,
-            )
+    # 不動産: 指数が取れなければ査定額のまま（階段にはなるが値は出る）
+    estate_series, _ = store.price_series_for_security(estate)
+    if not store.get_price_rows("re_index", re_index.parse_ref(_ESTATE_INDEX))[0]:
+        w("サンプル: 不動産価格指数を取得できなかったため、不動産は査定額のままです")
+    for d in snap_dates:
+        value = _price_on(estate_series, d) or _ESTATE_APPRAISAL
+        snap(ESTATE_ACCOUNT, estate.id, d,
+             quantity=Decimal(1), avg_cost=_ESTATE_APPRAISAL,
+             reported_value_jpy=_yen(value),
+             reported_pl_jpy=_yen(value) - _ESTATE_APPRAISAL)
 
-    # --- 国内株: 株数は固定。1 銘柄だけ途中で買う -------------------------
-    month_list = sorted(monthly)
-    for s in _STOCKS:
-        sid = security(s.name, AssetClass.STOCK_JP, Unit.SHARE, priced=True)
-        series = _walk(rng, days, s.price0, s.drift, s.vol)
-        keep_prices(sid, series)
-        bought_on = month_list[s.bought_at]
-        avg = _yen(_price_on(series, bought_on) * Decimal(str(s.cost_ratio)))
-        for d in snap_dates:
-            if d < bought_on:
-                continue
-            px = _price_on(series, d)
-            value = px * s.shares
-            snap(
-                broker.id, sid, d,
-                quantity=Decimal(s.shares),
-                avg_cost=avg,
-                reported_price=px,
-                reported_value_jpy=value,
-                reported_pl_jpy=value - avg * s.shares,
-            )
-
-    # --- 預金: 普通預金は月次で上下、定期と証券口座の預り金はほぼ一定 -------
-    cash_id = security(CASH_SECURITY_NAME, AssetClass.CASH, Unit.CURRENCY)
-    ordinary = 1_650_000
-    deposit = 80_000
+    # 預金: 普通預金は月次で上下、定期と証券口座の預り金はほぼ一定
+    cash_id = store.create_security(Security(
+        name=CASH_SECURITY_NAME, name_key=make_name_key(CASH_SECURITY_NAME),
+        asset_class=AssetClass.CASH, unit=Unit.CURRENCY,
+        price_source_status=PriceSourceStatus.NOT_REQUIRED,
+    ))
+    ordinary, deposit = 1_650_000, 80_000
     for d in snap_dates:
         if d in monthly:
             ordinary += rng.randrange(-60_000, 90_000, 1_000)
             deposit = rng.choice((70_000, 80_000, 85_000, 90_000))
-        for acct, seq, label, amount in (
-            (bank.id, 0, "普通預金", ordinary),
-            (bank.id, 1, "定期預金", 1_000_000),
-            (broker.id, 2, "預り金", deposit),
+        for account, seq, label, amount in (
+            (BANK, 0, "普通預金", ordinary),
+            (BANK, 1, "定期預金", 1_000_000),
+            (BROKER, 2, "預り金", deposit),
         ):
-            snap(
-                acct, cash_id, d,
-                lot_seq=seq,
-                lot_label=label,
-                quantity=Decimal(amount),
-                reported_value_jpy=Decimal(amount),
-            )
+            snap(account, cash_id, d, lot_seq=seq, lot_label=label,
+                 quantity=Decimal(amount), reported_value_jpy=Decimal(amount))
 
-    # --- 年金: 評価額のみ（quantity=1、avg_cost は拠出の総額） -------------
-    pension_id = security("架空確定拠出年金", AssetClass.PENSION, Unit.UNIT)
-    contributed = Decimal(1_380_000)
-    value = 1_520_000.0
-    for d in snap_dates:
-        if d in monthly:
-            contributed += 23_000
-            value = value * (1 + rng.gauss(0.006, 0.02)) + 23_000
-        snap(
-            pension_acct.id, pension_id, d,
-            quantity=Decimal(1),
-            avg_cost=contributed,
-            reported_value_jpy=_yen(value),
-            reported_pl_jpy=_yen(value) - contributed,
-        )
-
-    # --- ポイント --------------------------------------------------------
-    point_id = security("架空ポイント", AssetClass.POINT, Unit.POINT)
+    # ポイント
+    point_id = store.create_security(Security(
+        name="共通ポイント", name_key=make_name_key("共通ポイント"),
+        asset_class=AssetClass.POINT, unit=Unit.POINT,
+        price_source_status=PriceSourceStatus.NOT_REQUIRED,
+    ))
     points = 8_400
     for d in snap_dates:
         if d in monthly:
             points = max(0, points + rng.randrange(-1_500, 2_500, 10))
-        snap(
-            point_acct.id, point_id, d,
-            lot_label="架空ポイント",
-            quantity=Decimal(points),
-            reported_value_jpy=Decimal(points),
-        )
+        snap(POINT_ACCOUNT, point_id, d, lot_label="共通ポイント",
+             quantity=Decimal(points), reported_value_jpy=Decimal(points))
 
     for s in snaps:
         store.upsert_snapshot(s)
-    with store.connect() as conn:
-        conn.executemany(
-            """INSERT INTO daily_prices (source, source_id, date, price, currency)
-               VALUES ('manual', ?, ?, ?, 'JPY')
-               ON CONFLICT(source, source_id, date) DO UPDATE SET price = excluded.price""",
-            prices,
-        )
+    return skipped
 
 
-def seed_if_empty(store: Store, today: date | None = None) -> bool:
-    """スナップショットが 1 件も無ければサンプルを書く。書いたら True。"""
+def _accumulate(
+    h: _Holding,
+    sec: Security,
+    series: dict[str, Decimal],
+    snap_dates: Iterable[date],
+    monthly: set[date],
+    snap: Callable[..., None],
+) -> None:
+    """積立: 月次の取込日にその日の基準価額で買い足す（初回はまとめて）。"""
+    units = Decimal(0)
+    cost = Decimal(0)
+    for d in snap_dates:
+        nav = _price_on(series, d)
+        if nav is None:
+            continue
+        if d in monthly:
+            buy = Decimal(h.initial_jpy if units == 0 else h.monthly_jpy)
+            units += (buy * h.divisor / nav).quantize(Decimal("1"), rounding=ROUND_DOWN)
+            cost += buy
+        if units == 0:
+            continue
+        value = _yen(units * nav / h.divisor)
+        # 年金の取得価額は拠出の総額、投信は 1 万口あたりの平均取得単価
+        avg = cost if h.asset_class == AssetClass.PENSION else (
+            cost * h.divisor / units).quantize(Decimal("0.01"))
+        snap(h.account, sec.id, d, quantity=units, avg_cost=avg,
+             reported_price=nav, reported_value_jpy=value,
+             reported_pl_jpy=value - cost)
+
+
+def _buy_once(
+    h: _Holding,
+    sec: Security,
+    series: dict[str, Decimal],
+    fx_usd: dict[str, Decimal],
+    snap_dates: Iterable[date],
+    month_list: list[date],
+    snap: Callable[..., None],
+) -> None:
+    """決まった数量を、指定の月次取込日の価格で買って持ち続ける。"""
+    qty = Decimal(h.quantity or "0")
+    bought_on = month_list[h.bought_at]
+    avg = _price_on(series, bought_on)
+    if avg is None:
+        return
+    avg = _cents(avg)
+    for d in snap_dates:
+        if d < bought_on:
+            continue
+        px = _price_on(series, d)
+        if px is None:
+            continue
+        rate = Decimal(1)
+        if h.currency != "JPY":
+            rate = _price_on(fx_usd, d) or Decimal(0)
+            if not rate:
+                continue
+        value = _yen(qty * px * rate / h.divisor)
+        snap(h.account, sec.id, d, quantity=qty, avg_cost=avg,
+             reported_price=_cents(px), reported_value_jpy=value,
+             reported_pl_jpy=_yen(value - qty * avg * rate / h.divisor))
+
+
+def seed_if_empty(
+    store: Store,
+    today: date | None = None,
+    warn: WarnFn | None = None,
+    load_prices: LoadPricesFn | None = None,
+) -> tuple[bool, list[str]]:
+    """スナップショットが 1 件も無ければサンプルを書く。
+
+    戻り値は (書いたか, 価格が取れずに入れなかった銘柄)。
+    """
     if not is_empty(store):
-        return False
-    seed(store, today)
-    return True
+        return False, []
+    return True, seed(store, today, warn, load_prices)
