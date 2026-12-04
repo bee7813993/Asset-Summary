@@ -15,7 +15,7 @@
 #   単独で起動する（CS リポジトリ側 compose の include 例も参照）。
 # - ポートは既定でループバック（127.0.0.1）にのみ publish する。手元以外
 #   （LAN の別端末・ポート転送の先）から開くには .env で BIND_ADDR=0.0.0.0。
-#   その場合は AS_ALLOWED_EMAILS も必ず設定すること — 空のままだと AS は
+#   その場合は AS_OWNER_EMAIL も必ず設定すること — 空のままだと AS は
 #   認証なしで全 API を開く。Docker の publish は Linux では UFW 等も素通りする。
 
 name: asset-stack
@@ -47,17 +47,17 @@ services:
       - CS_SERVICE_TOKEN=${CS_SERVICE_TOKEN:-}
       # CS がマルチユーザーの場合に読む台帳の Google sub（AS 認証オフ時用）
       - CS_USER_SUB=${CS_USER_SUB:-}
-      # ログインゲート。AS_ALLOWED_EMAILS を書いたときだけ有効になり、未設定なら
-      # 従来どおり認証なし。ポート転送などで手元以外から開くなら必ず設定すること
+      # ログインゲート。オーナー（AS_OWNER_EMAIL）を書いたときだけ有効になり、
+      # 未設定なら従来どおり認証なし。ポート転送などで手元以外から開くなら必ず設定すること
       # （AS には CS のような初回セットアップ画面が無いので、OAuth の資格情報も
       # ここから渡す。CS と同じクライアントを使い、リダイレクト URI に
       # ${AS_PUBLIC_URL}/auth/callback を追加登録する）。
       # 同上。空ならアプリ側の既定（http://localhost:8010）が使われる。
       - AS_BASE_URL=${AS_PUBLIC_URL:-}
+      # オーナー（本物の DB の持ち主）。他の人は設定 → アカウント管理から追加する。
+      # AS_ALLOWED_EMAILS は旧名（1 人だけ書いてあればその人がオーナー）。
+      - AS_OWNER_EMAIL=${AS_OWNER_EMAIL:-}
       - AS_ALLOWED_EMAILS=${AS_ALLOWED_EMAILS:-}
-      # デモ用アカウント。ここに書いた人はサンプルの /data/demo.db を見る
-      # （本物の DB は見えない。初回起動時に作成）。
-      - AS_DEMO_EMAILS=${AS_DEMO_EMAILS:-}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       - AS_SECRET_KEY=${AS_SECRET_KEY:-}

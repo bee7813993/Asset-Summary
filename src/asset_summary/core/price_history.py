@@ -79,7 +79,7 @@ def _run_parallel(tasks: list[Callable[[], None]], w: WarnFn) -> None:
     if len(tasks) == 1:
         _safe(tasks[0], w)
         return
-    # 呼び出し元の contextvars（デモ利用者の DB 切替）をワーカーへ引き継ぐ。
+    # 呼び出し元の contextvars（利用者ごとの DB 切替）をワーカーへ引き継ぐ。
     # 1 つの Context に同時に入れるのは 1 スレッドだけなので、タスクごとに複製する。
     ctxs = [contextvars.copy_context() for _ in tasks]
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:

@@ -1,14 +1,19 @@
-"""Google OAuth 2.0 によるログインゲート（任意有効化）。
+"""Google OAuth 2.0 によるログインゲート（任意有効化）と、誰がログインできるか。
 
-Crypto-Summary の web/auth.py を踏襲。ただし AS は単一 DB のまま —
-認証は「メール許可リストによる入場ゲート」であってマルチテナントではない。
-ログインした利用者の Google sub は、Crypto-Summary 連携の X-CS-User に使う。
+Crypto-Summary の web/auth.py を踏襲。DB は利用者ごとに分かれている:
 
-有効化条件: 環境変数 AS_ALLOWED_EMAILS（または AS_DEMO_EMAILS）が設定されていること。
-未設定なら SessionMiddleware もゲートも登録されず、従来どおり認証なしで動く。
+- オーナー: AS_OWNER_EMAIL で決める。本物の DB（AS_DB_PATH）の持ち主で、
+  アカウント管理画面で利用者を追加・削除できる。画面からは変えられない。
+- 利用者: オーナーがアカウント管理画面で追加した人（web/users.py の台帳）。
+  ログインすると自分専用の DB を使い、オーナーのデータは見えない。
 
-AS_DEMO_EMAILS のアカウントもログインできるが、見えるのはサンプルの DB
-（web/demo.py）。両方に書いたアカウントはデモ扱いになる。
+AS_OWNER_EMAIL が無いときは、旧設定 AS_ALLOWED_EMAILS がちょうど 1 件なら
+その人をオーナーとみなす（それまでの .env を書き換えずに動くように）。
+
+有効化条件: AS_OWNER_EMAIL か AS_ALLOWED_EMAILS が設定されていること。
+未設定なら SessionMiddleware もゲートも登録されず、従来どおり認証なしで
+（DB 1 つで）動く。ログインした人の Google sub は Crypto-Summary 連携の
+X-CS-User に使う。
 """
 
 from __future__ import annotations
@@ -16,31 +21,65 @@ from __future__ import annotations
 import os
 import secrets
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
-from .demo import demo_emails
-
 router = APIRouter()
 
 
-def auth_enabled() -> bool:
-    return bool(allowed_emails() or demo_emails())
-
-
 def allowed_emails() -> set[str]:
+    """旧設定 AS_ALLOWED_EMAILS（オーナーの指定にだけ使う）。"""
     raw = os.environ.get("AS_ALLOWED_EMAILS", "")
     return {e.strip().lower() for e in raw.split(",") if e.strip()}
 
 
-def email_allowed(email: str | None) -> bool:
-    """ログインしてよいか（本物の DB を見る人とデモの人の両方）。"""
-    if not email:
-        return False
-    key = email.strip().lower()
-    return key in allowed_emails() or key in demo_emails()
+def owner_email() -> str | None:
+    """オーナーのメール。決められなければ None（check_config が起動を止める）。"""
+    explicit = os.environ.get("AS_OWNER_EMAIL", "").strip().lower()
+    if explicit:
+        return explicit
+    legacy = allowed_emails()
+    if len(legacy) == 1:
+        return next(iter(legacy))
+    return None
+
+
+def auth_enabled() -> bool:
+    return bool(os.environ.get("AS_OWNER_EMAIL", "").strip() or allowed_emails())
+
+
+def check_config() -> None:
+    """ログインの設定が中途半端なら起動を止める（ゲート無しで公開しないため）。"""
+    if auth_enabled() and owner_email() is None:
+        raise RuntimeError(
+            "AS_ALLOWED_EMAILS に複数のアドレスがあり、どれがオーナーか決められません。"
+            "オーナーを AS_OWNER_EMAIL に書き、他の人はアカウント管理画面から追加してください。"
+        )
+    if os.environ.get("AS_REQUIRE_LOGIN", "").strip() in ("1", "true", "yes") and not auth_enabled():
+        raise RuntimeError(
+            "AS_REQUIRE_LOGIN が有効ですが、オーナー（AS_OWNER_EMAIL）が設定されていません。"
+        )
+
+
+def is_owner(email: str | None) -> bool:
+    owner = owner_email()
+    return bool(owner and email and email.strip().lower() == owner)
+
+
+def login_account(request: Request, email: str | None) -> tuple[str, dict[str, Any] | None] | None:
+    """この人がいまログインしてよいか。
+
+    ("owner", None) / ("user", 台帳の行) / None（許可されていない）。
+    利用者の台帳は create_app が app.state.users に置く。
+    """
+    if is_owner(email):
+        return ("owner", None)
+    users = getattr(request.app.state, "users", None)
+    account = users.active_by_email(email) if users is not None else None
+    return ("user", account) if account else None
 
 
 DEFAULT_BASE_URL = "http://localhost:8010"
@@ -204,12 +243,20 @@ async def auth_callback(request: Request):
     user = token.get("userinfo")
     if not user:
         raise HTTPException(status_code=400, detail="userinfo not found")
-    if not email_allowed(user.get("email")):
-        # 許可リスト外 — セッションを残さずログイン画面へ戻す
+    # 利用者はメールで見分けるので、Google が確認済みのメールだけを信じる
+    account = (
+        login_account(request, user.get("email"))
+        if user.get("email_verified", True) is not False
+        else None
+    )
+    if account is None:
+        # オーナーでも追加済みの利用者でもない — セッションを残さずログイン画面へ戻す
         request.session.clear()
         return RedirectResponse(
             url=(request.scope.get("root_path") or "") + "/?login=denied"
         )
+    if account[0] == "user":
+        request.app.state.users.touch_login(user.get("email"))
     request.session["user"] = {
         "sub": user["sub"],
         "email": user["email"],
@@ -230,4 +277,11 @@ async def me(request: Request) -> dict:
     user = request.session.get("user")
     if not user:
         return {"authenticated": False, "enabled": True}
-    return {"authenticated": True, "enabled": True, **user}
+    account = login_account(request, user.get("email"))
+    if account is None:
+        # ログイン後にアカウント管理で削除された — 残っていたセッションを捨てる
+        request.session.clear()
+        return {"authenticated": False, "enabled": True}
+    return {
+        "authenticated": True, "enabled": True, "owner": account[0] == "owner", **user,
+    }

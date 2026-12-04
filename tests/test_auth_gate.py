@@ -1,4 +1,8 @@
-"""ログインゲート（AS_ALLOWED_EMAILS で任意有効化）のテスト。"""
+"""ログインゲート（オーナーの設定で任意有効化）のテスト。
+
+誰がログインできるか（オーナーと、アカウント管理で追加した利用者）は
+tests/test_users.py で見る。
+"""
 
 from __future__ import annotations
 
@@ -19,6 +23,8 @@ from asset_summary.web import auth as as_auth
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     monkeypatch.delenv("AS_ALLOWED_EMAILS", raising=False)
+    monkeypatch.delenv("AS_OWNER_EMAIL", raising=False)
+    monkeypatch.delenv("AS_REQUIRE_LOGIN", raising=False)
     monkeypatch.delenv("AS_SECRET_KEY", raising=False)
     monkeypatch.delenv("AS_BASE_URL", raising=False)
     monkeypatch.delenv("CS_BASE_URL", raising=False)
@@ -26,7 +32,7 @@ def _clean_env(monkeypatch):
 
 
 def _auth_env(monkeypatch):
-    monkeypatch.setenv("AS_ALLOWED_EMAILS", "me@example.com, other@example.com")
+    monkeypatch.setenv("AS_OWNER_EMAIL", "me@example.com")
     monkeypatch.setenv("GOOGLE_CLIENT_ID", "cid")
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "csec")
 
@@ -70,14 +76,13 @@ def test_gate_missing_google_env_fails_closed(tmp_path, monkeypatch):
 # ---- 純関数 ----
 
 
-def test_email_allowed(monkeypatch):
-    monkeypatch.setenv("AS_ALLOWED_EMAILS", " Me@Example.com , other@example.com ")
-    assert as_auth.email_allowed("me@example.com") is True
-    assert as_auth.email_allowed("ME@EXAMPLE.COM") is True
-    assert as_auth.email_allowed("other@example.com") is True
-    assert as_auth.email_allowed("evil@example.com") is False
-    assert as_auth.email_allowed("") is False
-    assert as_auth.email_allowed(None) is False
+def test_is_owner(monkeypatch):
+    monkeypatch.setenv("AS_OWNER_EMAIL", " Me@Example.com ")
+    assert as_auth.is_owner("me@example.com") is True
+    assert as_auth.is_owner("ME@EXAMPLE.COM") is True
+    assert as_auth.is_owner("other@example.com") is False
+    assert as_auth.is_owner("") is False
+    assert as_auth.is_owner(None) is False
 
 
 def test_https_only_follows_base_url(monkeypatch):

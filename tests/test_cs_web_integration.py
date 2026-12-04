@@ -166,6 +166,8 @@ def test_summary_merges_cs(client, store, monkeypatch):
     assert crypto_cls["weight"] is not None
     assert data["crypto_summary"] == {
         "configured": True,
+        "enabled": True,
+        "linked": True,  # 取れたので「連携済み」になる
         "connected": True,
         "generated_at": "2026-08-06T00:00:00+00:00",
     }
@@ -186,23 +188,60 @@ def test_summary_disabled_without_env(client, monkeypatch):
     assert all(h.get("origin") != "crypto_summary" for h in data["holdings"])
 
 
-def test_summary_cs_down_degrades_with_warning(client, store, monkeypatch):
-    sec_id = _seed_stock(store)
-    monkeypatch.setattr(
-        web_app, "fetch_spot", lambda s, secs, warn=None: {sec_id: D("1200")}
-    )
-
+def _patch_cs_down(monkeypatch):
     def fake(currency, user_sub, warn=None):
         if warn:
             warn("Crypto-Summary に接続できません")
         return None
 
     monkeypatch.setattr(web_app, "fetch_cs_summary", fake)
+
+
+def test_summary_cs_never_linked_degrades_silently(client, store, monkeypatch):
+    """一度も連携できていない人には、取れないことを警告しない（未連携は異常ではない）。"""
+    sec_id = _seed_stock(store)
+    monkeypatch.setattr(
+        web_app, "fetch_spot", lambda s, secs, warn=None: {sec_id: D("1200")}
+    )
+    _patch_cs_down(monkeypatch)
     data = client.get("/api/summary").json()
     assert data["total_value"] == "120000"  # 手動分のみ
     assert data["crypto_summary"]["configured"] is True
     assert data["crypto_summary"]["connected"] is False
+    assert data["crypto_summary"]["linked"] is False
+    assert data["warnings"] == []
+
+
+def test_summary_cs_down_warns_once_linked(client, store, monkeypatch):
+    """一度でも連携できた人には、取れなくなったら理由を出す（総額が下がるため）。"""
+    sec_id = _seed_stock(store)
+    monkeypatch.setattr(
+        web_app, "fetch_spot", lambda s, secs, warn=None: {sec_id: D("1200")}
+    )
+    _patch_cs_summary(monkeypatch, _cs_payload())
+    assert client.get("/api/summary").json()["crypto_summary"]["linked"] is True
+    _patch_cs_down(monkeypatch)
+    data = client.get("/api/summary").json()
+    assert data["total_value"] == "120000"
+    assert data["crypto_summary"]["linked"] is True
+    assert data["crypto_summary"]["connected"] is False
     assert any("接続できません" in w for w in data["warnings"])
+
+
+def test_summary_cs_turned_off_by_user(client, store, monkeypatch):
+    """利用者が連携をオフにしたら問い合わせもしない。"""
+    def boom(currency, user_sub, warn=None):  # 呼ばれてはいけない
+        raise AssertionError("CS へのアクセスが発生した")
+
+    assert client.put("/api/settings", json={"cs_enabled": False}).status_code == 200
+    assert client.get("/api/meta").json()["settings"]["cs_enabled"] is False
+    monkeypatch.setattr(web_app, "fetch_cs_summary", boom)
+    data = client.get("/api/summary").json()
+    assert data["crypto_summary"]["enabled"] is False
+    assert data["crypto_summary"]["connected"] is None
+    assert data["warnings"] == []
+    status = client.get("/api/crypto-summary/status").json()
+    assert status["enabled"] is False and status["connected"] is None
 
 
 def test_summary_respects_include_crypto_off(client, store, monkeypatch):
@@ -389,6 +428,8 @@ def test_cs_status_enabled(client, monkeypatch):
     _patch_cs_summary(monkeypatch, _cs_payload())
     data = client.get("/api/crypto-summary/status").json()
     assert data["configured"] is True
+    assert data["enabled"] is True
+    assert data["linked"] is True
     assert data["connected"] is True
     assert data["url"] == CS_URL
     assert data["asset_count"] == 1
@@ -401,6 +442,8 @@ def test_cs_status_disabled(client, monkeypatch):
     data = client.get("/api/crypto-summary/status").json()
     assert data == {
         "configured": False,
+        "enabled": False,
+        "linked": False,
         "connected": None,
         "url": None,
         "currency": "JPY",
@@ -410,6 +453,15 @@ def test_cs_status_disabled(client, monkeypatch):
         "warnings": [],
         "generated_at": data["generated_at"],
     }
+
+
+def test_cs_status_not_linked_reports_reason(client, monkeypatch):
+    """状態カードは見るための窓なので、未連携でも理由を返す。"""
+    _patch_cs_down(monkeypatch)
+    data = client.get("/api/crypto-summary/status").json()
+    assert data["connected"] is False
+    assert data["linked"] is False
+    assert any("接続できません" in w for w in data["warnings"])
 
 
 def _fake_cs_accounts(asset, currency, user_sub, warn=None):

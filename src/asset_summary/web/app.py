@@ -99,9 +99,10 @@ from ..importers.tx_service import (
     recompute_for_securities,
     remap_tx_preview,
 )
-from ..core import demo_data
+from ..core import sample_data
 from . import auth as as_auth
-from . import demo
+from . import userdb
+from .users import UserError, UserRegistry
 
 ZERO = Decimal("0")
 _TWO_DP = Decimal("0.01")
@@ -797,7 +798,41 @@ def _cs_effective_currency(cur: str, fx: dict[str, Decimal]) -> str:
     return cur if (cur == "JPY" or fx.get(cur)) else "JPY"
 
 
+def _cs_on(settings: dict[str, str]) -> bool:
+    """この利用者が Crypto-Summary 連携を使うか。
+
+    CS がどこにあるかはシステム全体の設定（CS_BASE_URL）で、使うかどうかは
+    利用者ごとの設定（その人の DB の cs_enabled。既定はオン）。
+    """
+    return crypto_summary_client.is_enabled() and settings.get("cs_enabled", "1") == "1"
+
+
+def _cs_quiet(_msg: str) -> None:
+    """CS から取れなかった理由を、資産の画面に出さないときの受け皿。"""
+
+
+def _cs_warn_sink(
+    settings: dict[str, str], warnings: list[str]
+) -> crypto_summary_client.WarnFn:
+    """CS から取れなかった理由を、資産の画面の警告に出すか。
+
+    CS 連携は後から足せる機能で、まだ一度もつながったことのない人（CS に
+    その人の台帳が無い等）にとっては「未連携」であって異常ではないので出さない。
+    一度でも取れたことのある人にだけ出す。その人は暗号資産が合計から抜けて
+    総額が下がるので、理由を見せないと資産が減ったと誤解する。
+    """
+    return warnings.append if settings.get("cs_linked") == "1" else _cs_quiet
+
+
+def _note_cs_linked(store: Store, settings: dict[str, str], ok: bool) -> None:
+    """CS から取れたら「連携済み」を覚える（以後は取れないときに警告を出す）。"""
+    if ok and settings.get("cs_linked") != "1":
+        store.set_setting("cs_linked", "1")
+        settings["cs_linked"] = "1"
+
+
 def _apply_cs_merge(
+    store: Store,
     res: dict[str, Any],
     settings: dict[str, str],
     currency: str,
@@ -806,12 +841,22 @@ def _apply_cs_merge(
 ) -> dict[str, Any]:
     """Crypto-Summary 分を summarize() 結果へ合算し、接続状態ブロックを返す。
 
+    利用者が連携をオフにしていれば問い合わせもしない。取れなかった理由を
+    warnings に出すのは、一度でも連携できたことのある人だけ（_cs_warn_sink）。
     fetch_cs_summary はモジュール名前空間経由（テストの monkeypatch 対象）。
     """
     if not crypto_summary_client.is_enabled():
         return {"configured": False, "connected": None, "generated_at": None}
-    cs = fetch_cs_summary(currency, user_sub, warn=warnings.append)
-    cs_total = merge_cs_into_summary(res, cs, settings, currency, warn=warnings.append)
+    if not _cs_on(settings):
+        return {
+            "configured": True, "enabled": False,
+            "linked": settings.get("cs_linked") == "1",
+            "connected": None, "generated_at": None,
+        }
+    cs = fetch_cs_summary(currency, user_sub, warn=_cs_warn_sink(settings, warnings))
+    _note_cs_linked(store, settings, cs is not None)
+    warn = _cs_warn_sink(settings, warnings)
+    cs_total = merge_cs_into_summary(res, cs, settings, currency, warn=warn)
     if cs_total is not None:
         # CS の /api/summary は各資産の前日値を返すので、合算は行から作れる
         # （追加リクエスト0）。前日値を返さない旧 CS 相手のときだけ、
@@ -823,12 +868,14 @@ def _apply_cs_merge(
         if diff is None:
             prev, diff, _pct = crypto_summary_client.cs_total_day_change(
                 currency, user_sub, cs_total,
-                fetch=fetch_cs_history, warn=warnings.append,
+                fetch=fetch_cs_history, warn=warn,
             )
             partial = False
         crypto_summary_client.merge_cs_day_change(res, settings, prev, diff, partial)
     return {
         "configured": True,
+        "enabled": True,
+        "linked": settings.get("cs_linked") == "1",
         "connected": cs is not None,
         "generated_at": (cs or {}).get("generated_at"),
     }
@@ -838,7 +885,7 @@ def _fill_cs_asset_day_changes(
     res: dict[str, Any],
     currency: str,
     user_sub: str | None,
-    warnings: list[str],
+    warn: crypto_summary_client.WarnFn,
 ) -> None:
     """CS 由来コインの行に前日比を埋める（前日値を返さない旧 CS 向けの保険）。
 
@@ -856,7 +903,7 @@ def _fill_cs_asset_day_changes(
     if not rows:
         return
     crypto_summary_client.cs_asset_day_changes(
-        rows, currency, user_sub, fetch=fetch_cs_history, warn=warnings.append
+        rows, currency, user_sub, fetch=fetch_cs_history, warn=warn
     )
 
 
@@ -869,7 +916,7 @@ def compute_summary(
     cur = _resolve_currency(currency, settings)
     res, _spot, _fx = _summarize_now(store, cur, warnings)
     cs_block = _apply_cs_merge(
-        res, settings, _cs_effective_currency(cur, _fx),
+        store, res, settings, _cs_effective_currency(cur, _fx),
         user_sub or _cs_user_sub(None), warnings,
     )
     holdings = [_ser_holding(h) for h in res["holdings"]]
@@ -991,20 +1038,14 @@ def _app_path(request: Request) -> str:
 
 
 def create_app(db_path: str = "data/assets.db") -> FastAPI:
-    # デモ利用者のリクエスト中だけ接続先がデモ用 DB に切り替わる（web/demo.py）。
-    # 切替の無いリクエスト・起動処理・別スレッドでは本物の DB を使う。
-    store = demo.ScopedStore(db_path)
-
-    # デモ用アカウントがあるときだけ、サンプル入りの DB を用意する。
-    demo_store: Store | None = None
-    if demo.demo_emails():
-        demo_store = Store(demo.demo_db_path(db_path))
-        if demo_data.seed_if_empty(demo_store):
-            log.info("デモ用のサンプルデータを作成しました: %s", demo_store.db_path)
+    # オーナー以外（アカウント管理で追加した利用者）のリクエスト中だけ、
+    # 接続先がその人の DB に切り替わる（web/userdb.py）。切替の無いリクエスト・
+    # 起動処理・別スレッドではオーナーの DB（db_path）を使う。
+    store = userdb.ScopedStore(db_path)
 
     # MF PDF 受信フォルダの監視スレッド。lifespan で起動・停止する
     # （TestClient を with なしで使うテストでは起動しない）。
-    # 取込先は常に本物の DB（切替の効かない専用の Store を渡す）。
+    # 取込先は常にオーナーの DB（切替の効かない専用の Store を渡す）。
     inbox_watcher = InboxWatcher(Store(db_path), db_path)
 
     @asynccontextmanager
@@ -1071,9 +1112,17 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
     # ------------------------------------------------------------------
-    # 認証（任意有効化のログインゲート — AS_ALLOWED_EMAILS 設定時のみ）
+    # 認証（任意有効化のログインゲート — オーナーを設定したときのみ）
     # ------------------------------------------------------------------
     from .auth import auth_enabled, https_only, router as auth_router, session_secret
+
+    as_auth.check_config()
+    if os.environ.get("AS_DEMO_EMAILS", "").strip():
+        log.warning(
+            "AS_DEMO_EMAILS は使われなくなりました。オーナーとしてログインし、"
+            "設定 → アカウント管理から利用者を追加してください。"
+        )
+    users: UserRegistry | None = None
 
     if auth_enabled():
         if not (
@@ -1082,9 +1131,12 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         ):
             # 半端な設定でゲートなし公開になるのを防ぐ（fail-closed）
             raise RuntimeError(
-                "AS_ALLOWED_EMAILS が設定されていますが GOOGLE_CLIENT_ID / "
+                "オーナー（AS_OWNER_EMAIL）が設定されていますが GOOGLE_CLIENT_ID / "
                 "GOOGLE_CLIENT_SECRET がありません。両方設定してください。"
             )
+        # 利用者の台帳と各人の DB は、オーナーの DB と同じフォルダに置く
+        users = UserRegistry(Path(db_path).resolve().parent)
+        app.state.users = users
 
         # 認証不要で通すパス: 画面の骨組み・静的ファイル・認証フロー・死活監視
         _open_paths = ("/static", "/auth/")
@@ -1103,13 +1155,17 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             if not user:
                 # ミドルウェアでは HTTPException を投げられないので直接応答
                 return JSONResponse({"detail": "Not authenticated"}, status_code=401)
-            if demo.is_demo_email(user.get("email")):
-                if demo_store is None:  # 起動後に設定が変わった等。本物は見せない
-                    return JSONResponse(
-                        {"detail": "デモ用の DB がありません"}, status_code=403
-                    )
+            # セッションがあるだけでは通さない。ログイン後に削除された人を
+            # 次のリクエストから締め出すため、毎回いまの台帳で確かめる。
+            account = as_auth.login_account(request, user.get("email"))
+            if account is None:
+                request.session.clear()
+                return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+            kind, row = account
+            if kind == "user":
+                assert users is not None and row is not None
                 # ここで立てた文脈は call_next が起こすエンドポイント側へ引き継がれる
-                with demo.use_store(demo_store):
+                with userdb.use_store(users.store_for(row["id"])):
                     return await call_next(request)
             return await call_next(request)
 
@@ -1202,6 +1258,8 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
                 "include_points": settings.get("include_points", "1") == "1",
                 "default_currency": settings.get("default_currency", "JPY"),
                 "merge_cash": portfolio.merge_cash_enabled(settings),
+                # この利用者が Crypto-Summary 連携を使うか（既定オン）
+                "cs_enabled": settings.get("cs_enabled", "1") == "1",
                 "dashboard_layout": _dashboard_layout(settings),
                 "dashboard_chip_classes": _dashboard_chip_classes(settings),
             },
@@ -1226,7 +1284,7 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         cur = _resolve_currency(currency, settings)
         res, _spot, _fx = _summarize_now(store, cur, warnings)
         cs_block = _apply_cs_merge(
-            res, settings, _cs_effective_currency(cur, _fx),
+            store, res, settings, _cs_effective_currency(cur, _fx),
             _cs_user_sub(request), warnings,
         )
         return {
@@ -1254,10 +1312,12 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         if asset_class == "crypto":
             cs_cur = _cs_effective_currency(cur, _fx)
             cs_block = _apply_cs_merge(
-                res, settings, cs_cur, _cs_user_sub(request), warnings,
+                store, res, settings, cs_cur, _cs_user_sub(request), warnings,
             )
             # コイン一覧を出す画面なので、ここだけコイン別の前日比も取りに行く
-            _fill_cs_asset_day_changes(res, cs_cur, _cs_user_sub(request), warnings)
+            _fill_cs_asset_day_changes(
+                res, cs_cur, _cs_user_sub(request), _cs_warn_sink(settings, warnings)
+            )
         rows = [h for h in res["holdings"] if h["asset_class"] == asset_class]
         out = {
             "currency": cur,
@@ -1345,8 +1405,10 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         # CS 疑似口座のドリルダウン（ダッシュボードの口座一覧から遷移できる）
         if account == crypto_summary_client.CS_ACCOUNT_NAME:
             cs_cur = _cs_effective_currency(cur, _fx)
-            _apply_cs_merge(res, settings, cs_cur, _cs_user_sub(request), warnings)
-            _fill_cs_asset_day_changes(res, cs_cur, _cs_user_sub(request), warnings)
+            _apply_cs_merge(store, res, settings, cs_cur, _cs_user_sub(request), warnings)
+            _fill_cs_asset_day_changes(
+                res, cs_cur, _cs_user_sub(request), _cs_warn_sink(settings, warnings)
+            )
         rows = [h for h in res["holdings"] if h["account"] == account]
         return {
             "currency": cur,
@@ -1978,21 +2040,23 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         # FX フォールバック中（表示通貨レート無し→円ベースの点列）は
         # CS 履歴も JPY で取得して通貨を揃える
         cs_cur = "JPY" if (cur != "JPY" and jpy_disp_series is None) else cur
-        if crypto_summary_client.is_enabled() and (
+        cs_warn = _cs_warn_sink(settings, warnings)
+        if _cs_on(settings) and (
             (scope_t is None and crypto_included)
             or scope_t == ("class", "crypto")
             or scope_t == ("account", crypto_summary_client.CS_ACCOUNT_NAME)
         ):
             cs_hist = fetch_cs_history(
-                cs_cur, range_norm, "total", _cs_user_sub(request), warn=warnings.append
+                cs_cur, range_norm, "total", _cs_user_sub(request), warn=cs_warn
             )
+            _note_cs_linked(store, settings, cs_hist is not None)
             if cs_hist:
                 merge_cs_history(points, cs_hist.get("points"))
                 # is_partial は「系列がまだ埋まりきっていない」合図なので残す。
                 # 価格の付かないコインの名前は AS では扱わないため取り込まない。
                 cs_is_partial = bool(cs_hist.get("is_partial"))
         elif (
-            crypto_summary_client.is_enabled()
+            _cs_on(settings)
             and ratio_by_security is not None
             and crypto_included
         ):
@@ -2009,7 +2073,7 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             if cs_ratios:
                 hists = crypto_summary_client.fetch_cs_asset_histories(
                     cs_ratios, cs_cur, range_norm, sub,
-                    fetch=fetch_cs_history, warn=warnings.append,
+                    fetch=fetch_cs_history, warn=cs_warn,
                 )
                 for symbol, ratio in cs_ratios.items():
                     hist = hists.get(symbol)
@@ -2641,8 +2705,8 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
 
     @app.get("/api/import/inbox")
     def api_import_inbox_status() -> dict[str, Any]:
-        if demo.active():
-            # 受信フォルダは本物の DB の取込口。ファイル名も取込結果も見せない
+        if userdb.is_scoped():
+            # 受信フォルダはオーナーの DB の取込口。ファイル名も取込結果も見せない
             return {
                 "enabled": False, "dir": None,
                 "poll_seconds": inbox_watcher.poll_seconds, "running": False,
@@ -2653,7 +2717,7 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
     @app.post("/api/import/inbox/scan")
     def api_import_inbox_scan() -> dict[str, Any]:
         """受信フォルダを今すぐスキャンする（安定待ちも省略する）。"""
-        if demo.active() or not inbox_watcher.enabled:
+        if userdb.is_scoped() or not inbox_watcher.enabled:
             raise HTTPException(status_code=409, detail="受信フォルダは無効です")
         events = inbox_watcher.scan_once(force=True)
         return {"ok": True, "new_events": events, **inbox_watcher.status()}
@@ -2701,11 +2765,19 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
     def api_cs_status(
         request: Request, currency: str | None = Query(None)
     ) -> dict[str, Any]:
-        """接続状態（管理タブ・設定画面のカード用）。常に 200。"""
-        cur = _resolve_currency(currency, store.get_settings())
+        """接続状態（管理タブ・設定画面のカード用）。常に 200。
+
+        ここは状態を見るための窓なので、取れなかった理由は連携済みかどうかに
+        かかわらず warnings に入れる。enabled はこの利用者の設定、linked は
+        一度でも取れたことがあるか（無ければ「未連携」として扱う）。
+        """
+        settings = store.get_settings()
+        cur = _resolve_currency(currency, settings)
         enabled = crypto_summary_client.is_enabled()
         out: dict[str, Any] = {
             "configured": enabled,
+            "enabled": _cs_on(settings),
+            "linked": settings.get("cs_linked") == "1",
             "connected": None,
             "url": crypto_summary_client.public_url() if enabled else None,
             "currency": cur,
@@ -2715,10 +2787,12 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             "warnings": [],
             "generated_at": _utcnow_iso(),
         }
-        if not enabled:
+        if not out["enabled"]:
             return out
         warnings: list[str] = []
         cs = fetch_cs_summary(cur, _cs_user_sub(request), warn=warnings.append)
+        _note_cs_linked(store, settings, cs is not None)
+        out["linked"] = settings.get("cs_linked") == "1"
         out["warnings"] = warnings
         out["connected"] = cs is not None
         if cs:
@@ -2958,7 +3032,7 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         cur = _resolve_currency(currency, settings)
         res, _spot, _fx = _summarize_now(store, cur, warnings)
         _apply_cs_merge(
-            res, settings, _cs_effective_currency(cur, _fx),
+            store, res, settings, _cs_effective_currency(cur, _fx),
             _cs_user_sub(request), warnings,
         )
         tag_map = _tag_map_all()
@@ -3042,7 +3116,7 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         cur = _resolve_currency(currency, settings)
         res, _spot, _fx = _summarize_now(store, cur, warnings)
         _apply_cs_merge(
-            res, settings, _cs_effective_currency(cur, _fx),
+            store, res, settings, _cs_effective_currency(cur, _fx),
             _cs_user_sub(request), warnings,
         )
         tag_map = _tag_map_all()
@@ -3173,9 +3247,10 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         銘柄行が無いので、提案・適用のたびに生きた一覧を取り直す。
         CS 停止中は空（連携分の提案が出ないだけで、AS の銘柄は通常どおり）。
         """
-        if not crypto_summary_client.is_enabled():
+        settings = store.get_settings()
+        if not _cs_on(settings):
             return []
-        cur = _resolve_currency(None, store.get_settings())
+        cur = _resolve_currency(None, settings)
         cs = fetch_cs_summary(cur, _cs_user_sub(request))
         rows = crypto_summary_client.cs_holding_rows(cs, True, cur) if cs else []
         return [(r["id"], r["code"]) for r in rows]
@@ -3363,6 +3438,88 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         crypto_summary_client.clear_cache()
         return {"ok": True, "warnings": []}
 
+    # ------------------------------------------------------------------
+    # アカウント管理（オーナーだけ）
+    # ------------------------------------------------------------------
+
+    def _owner_users(request: Request) -> UserRegistry:
+        """オーナーのリクエストなら利用者の台帳を返す。それ以外は 403 / 404。"""
+        if users is None:
+            raise HTTPException(
+                status_code=404,
+                detail="アカウント管理はログインを有効にしたときだけ使えます",
+            )
+        email = (request.session.get("user") or {}).get("email")
+        if not as_auth.is_owner(email):
+            raise HTTPException(status_code=403, detail="オーナーだけが使えます")
+        return users
+
+    def _ser_user(u: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": u["id"],
+            "email": u["email"],
+            "active": bool(u["active"]),
+            "created_at": u["created_at"],
+            "last_login_at": u["last_login_at"],
+            "removed_at": u["removed_at"],
+        }
+
+    def _user_error(e: UserError) -> HTTPException:
+        return HTTPException(status_code=e.status, detail=str(e))
+
+    @app.get("/api/users")
+    def api_users_list(request: Request) -> dict[str, Any]:
+        reg = _owner_users(request)
+        return {
+            "owner": as_auth.owner_email(),
+            "users": [_ser_user(u) for u in reg.list()],
+            "generated_at": _utcnow_iso(),
+        }
+
+    @app.post("/api/users")
+    def api_users_add(
+        request: Request, payload: dict[str, Any] = Body(...)
+    ) -> dict[str, Any]:
+        """利用者を追加する。sample=true なら、その人の DB にサンプルを入れておく。
+
+        削除済みの同じメールなら復帰させる（以前の DB がそのまま戻る）。
+        サンプルは DB が空のときだけ入れる（復帰した人のデータを上書きしない）。
+        """
+        reg = _owner_users(request)
+        try:
+            user, reactivated = reg.add(payload.get("email"), as_auth.owner_email())
+        except UserError as e:
+            raise _user_error(e) from None
+        sampled = False
+        if payload.get("sample"):
+            sampled = sample_data.seed_if_empty(reg.store_for(user["id"]))
+        return {
+            "ok": True,
+            "user": _ser_user(user),
+            "reactivated": reactivated,
+            "sample_added": sampled,
+        }
+
+    @app.delete("/api/users/{user_id}")
+    def api_users_remove(request: Request, user_id: int) -> dict[str, Any]:
+        """ログインを止める。その人の DB は残す。"""
+        reg = _owner_users(request)
+        try:
+            user = reg.remove(user_id)
+        except UserError as e:
+            raise _user_error(e) from None
+        return {"ok": True, "user": _ser_user(user)}
+
+    @app.post("/api/users/{user_id}/purge")
+    def api_users_purge(request: Request, user_id: int) -> dict[str, Any]:
+        """削除済みの利用者を、DB ごと完全に消す。"""
+        reg = _owner_users(request)
+        try:
+            reg.purge(user_id)
+        except UserError as e:
+            raise _user_error(e) from None
+        return {"ok": True}
+
     @app.put("/api/settings")
     def api_settings_update(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         if "include_classes" in payload:
@@ -3390,6 +3547,8 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             )
         if "merge_cash" in payload:
             store.set_setting("merge_cash", "1" if payload["merge_cash"] else "0")
+        if "cs_enabled" in payload:
+            store.set_setting("cs_enabled", "1" if payload["cs_enabled"] else "0")
         if "dashboard_layout" in payload:
             raw = payload["dashboard_layout"]
             if not isinstance(raw, list):
