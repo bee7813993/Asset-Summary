@@ -27,6 +27,8 @@ let maskAmounts = localStorage.getItem("as_mask") === "1";
 
 // /api/meta の内容（asset_classes の色・ラベルなど）
 let META = null;
+// /auth/me の結果（ログイン有効時の自分。owner ならアカウント管理を出す）
+let ME = { authenticated: true, enabled: false, owner: false };
 let CLASS_META = {}; // id -> {label_ja, label_en, color}
 
 // チャートインスタンス
@@ -383,6 +385,16 @@ function classBadgeHtml(classId) {
 
 function csMeta() {
   return (META && META.crypto_summary) || { enabled: false, url: null };
+}
+
+/** Crypto-Summary につながらないことを、資産の画面で知らせるか。
+ *
+ * 連携は後から足せる機能なので、連携をオフにしている人や、まだ一度も連携
+ * できていない人（CS にその人の台帳が無い等）には出さない。一度でも連携
+ * できた人だけ — その人は暗号資産が合計から抜けて総額が下がるため。
+ */
+function _csShouldWarn(cs) {
+  return !!(cs && cs.configured && cs.enabled !== false && cs.linked && cs.connected === false);
 }
 
 function csBadgeHtml() {
@@ -1730,8 +1742,7 @@ function renderDashboard(data) {
       ` <a href="#settings">${t("dash.unlinkedLink")}</a>`
     );
   }
-  const cs = data.crypto_summary;
-  if (cs && cs.configured && cs.connected === false) {
+  if (_csShouldWarn(data.crypto_summary)) {
     extras.push(
       "⚠ " + escapeHtml(t("cs.unreachableWarn")) +
       ` <a href="#classes/detail?name=crypto">${t("cs.unreachableLink")}</a>`
@@ -1901,8 +1912,7 @@ async function showClassDetail(classId) {
       `/api/class-holdings?class=${encodeURIComponent(classId)}&currency=${currency}`
     );
     renderClassHoldings();
-    const cs = _classHoldings.crypto_summary;
-    if (cs && cs.configured && cs.connected === false) {
+    if (_csShouldWarn(_classHoldings.crypto_summary)) {
       renderWarningsInto(warnEl, [], "⚠ " + escapeHtml(t("cs.unreachableDetail")));
     }
   } catch (e) {
@@ -4277,7 +4287,9 @@ async function loadCsStatusCard() {
       `/api/crypto-summary/status?currency=${currentCurrency()}`
     );
     const parts = [];
-    if (d.connected) {
+    if (d.enabled === false) {
+      parts.push(`<p class="muted">${escapeHtml(t("cs.disabled"))}</p>`);
+    } else if (d.connected) {
       parts.push(
         `<p><span class="cs-dot-ok">●</span> ${escapeHtml(t("cs.connected"))}` +
         ` — ${escapeHtml(t("cs.statusSummary", { count: d.asset_count ?? "?" }))}` +
@@ -4288,6 +4300,12 @@ async function loadCsStatusCard() {
           t("status.updatedAt", { time: fmtDate(d.cs_generated_at) })
         )}</p>`);
       }
+    } else if (!d.linked) {
+      // まだ一度も連携できていない（CS にこのアカウントの台帳が無い等）。異常ではない
+      parts.push(
+        `<p><span class="muted">●</span> ${escapeHtml(t("cs.notLinked"))}</p>` +
+        `<p class="muted">${escapeHtml(t("cs.notLinkedDetail"))}</p>`
+      );
     } else {
       parts.push(
         `<p><span class="cs-dot-err">●</span> ${escapeHtml(t("cs.unreachable"))}</p>` +
@@ -5686,12 +5704,18 @@ async function loadSettingsPage() {
       document.getElementById("set-default-currency").value = s.default_currency;
     }
     document.getElementById("set-merge-cash").checked = s.merge_cash !== false;
+    // CS 連携のオン・オフは利用者ごと。接続先が設定されているときだけ出す
+    const csConfigured = !!csMeta().enabled;
+    document.getElementById("set-cs-enabled-row").classList.toggle("hidden", !csConfigured);
+    document.getElementById("set-cs-enabled-hint").classList.toggle("hidden", !csConfigured);
+    document.getElementById("set-cs-enabled").checked = s.cs_enabled !== false;
   } catch (e) {
     console.warn("[asset-summary] meta load:", e);
   }
   _syncCurrencyLabels();
   loadUnlinkedSecurities();
   loadSettingsCsStatus();
+  loadUsers();
   // 言語切替などで再表示された場合、保持している判定結果を描き直す
   if (_autolinkSuggestions && _autolinkSuggestions.length) renderAutolinkResults();
 }
@@ -5707,9 +5731,17 @@ async function loadSettingsCsStatus() {
   el.innerHTML = t("label.loading");
   try {
     const d = await fetchJSON("/api/crypto-summary/status");
-    const dot = d.connected
-      ? `<span class="cs-dot-ok">●</span> ${escapeHtml(t("cs.connected"))}`
-      : `<span class="cs-dot-err">●</span> ${escapeHtml(t("cs.unreachable"))}`;
+    let dot;
+    if (d.enabled === false) {
+      dot = `<span class="muted">●</span> ${escapeHtml(t("cs.disabled"))}`;
+    } else if (d.connected) {
+      dot = `<span class="cs-dot-ok">●</span> ${escapeHtml(t("cs.connected"))}`;
+    } else if (!d.linked) {
+      dot = `<span class="muted">●</span> ${escapeHtml(t("cs.notLinked"))}` +
+        ` — ${escapeHtml(t("cs.notLinkedDetail"))}`;
+    } else {
+      dot = `<span class="cs-dot-err">●</span> ${escapeHtml(t("cs.unreachable"))}`;
+    }
     const link = d.url
       ? ` — <a href="${escapeHtml(d.url)}" target="_blank" rel="noopener">${escapeHtml(d.url)}</a>`
       : "";
@@ -5798,6 +5830,109 @@ document.getElementById("set-merge-cash").addEventListener("change", (e) => {
   if (META && META.settings) META.settings.merge_cash = e.target.checked;
   // 保有一覧は表示のたびに /api/summary を引き直すので、保存だけで反映される
   _saveSettings({ merge_cash: e.target.checked });
+});
+
+document.getElementById("set-cs-enabled").addEventListener("change", async (e) => {
+  if (META && META.settings) META.settings.cs_enabled = e.target.checked;
+  await _saveSettings({ cs_enabled: e.target.checked });
+  loadSettingsCsStatus();
+});
+
+// ---- アカウント管理（オーナーだけ） ----
+
+async function loadUsers() {
+  const card = document.getElementById("settings-users-card");
+  if (!card) return;
+  const show = !!(ME && ME.enabled && ME.owner);
+  card.classList.toggle("hidden", !show);
+  if (!show) return;
+  const tbody = document.querySelector("#users-table tbody");
+  try {
+    const d = await fetchJSON("/api/users");
+    tbody.innerHTML = "";
+    const ownerTr = document.createElement("tr");
+    ownerTr.innerHTML =
+      `<td>${escapeHtml(d.owner || "")}</td>` +
+      `<td>${escapeHtml(t("users.owner"))}</td>` +
+      `<td class="muted">—</td><td class="muted">—</td><td></td>`;
+    tbody.appendChild(ownerTr);
+    (d.users || []).forEach((u) => tbody.appendChild(_userRow(u)));
+  } catch (e) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">${t("status.error")}${escapeHtml(e.message)}</td></tr>`;
+  }
+}
+
+function _userRow(u) {
+  const tr = document.createElement("tr");
+  const state = u.active ? t("users.active") : t("users.removed");
+  const lastLogin = u.last_login_at
+    ? escapeHtml(fmtDate(u.last_login_at))
+    : `<span class="muted">—</span>`;
+  tr.innerHTML = `
+    <td>${escapeHtml(u.email)}</td>
+    <td${u.active ? "" : ' class="muted"'}>${escapeHtml(state)}</td>
+    <td style="white-space:nowrap">${escapeHtml(fmtDate(u.created_at))}</td>
+    <td style="white-space:nowrap">${lastLogin}</td>
+    <td class="num" style="white-space:nowrap"></td>
+  `;
+  const cell = tr.lastElementChild;
+  if (u.active) {
+    cell.appendChild(_userBtn("delete-btn", t("users.removeBtn"), () => openConfirmDialog(
+      t("users.removeConfirmTitle"),
+      t("users.removeConfirmMsg", { email: u.email }),
+      async () => {
+        await apiCall(`/api/users/${u.id}`, "DELETE");
+        loadUsers();
+      },
+      t("users.removeBtn")
+    )));
+  } else {
+    cell.appendChild(_userBtn("link-btn", t("users.restoreBtn"), () => _addUser(u.email, false)));
+    cell.appendChild(document.createTextNode(" "));
+    cell.appendChild(_userBtn("delete-btn", t("users.purgeBtn"), () => openConfirmDialog(
+      t("users.purgeConfirmTitle"),
+      t("users.purgeConfirmMsg", { email: u.email }),
+      async () => {
+        await apiCall(`/api/users/${u.id}/purge`, "POST");
+        loadUsers();
+      },
+      t("users.purgeConfirmBtn")
+    )));
+  }
+  return tr;
+}
+
+function _userBtn(cls, label, onClick) {
+  const b = document.createElement("button");
+  b.className = cls;
+  b.textContent = label;
+  b.addEventListener("click", onClick);
+  return b;
+}
+
+async function _addUser(email, sample) {
+  hideResult("users-result");
+  try {
+    const d = await apiCall("/api/users", "POST", { email, sample });
+    const key = d.reactivated ? "users.restored"
+      : d.sample_added ? "users.addedSample" : "users.added";
+    showResult("users-result", true, t(key, { email: d.user.email }));
+    document.getElementById("users-add-email").value = "";
+    loadUsers();
+  } catch (e) {
+    showResult("users-result", false, t("users.addFail", { error: e.message }));
+  }
+}
+
+function _submitAddUser() {
+  _addUser(
+    document.getElementById("users-add-email").value.trim(),
+    document.getElementById("users-add-sample").checked
+  );
+}
+document.getElementById("users-add-btn").addEventListener("click", _submitAddUser);
+document.getElementById("users-add-email").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") _submitAddUser();
 });
 
 let _showLinkedList = false;  // 「連携済みの銘柄」リストの開閉（ページ再読込で閉じる）
@@ -7438,6 +7573,7 @@ async function _checkAuth() {
   if (saved) document.getElementById("currency").value = saved;
 
   const me = await _checkAuth();
+  ME = me;
   if (me.enabled && !me.authenticated) {
     applyI18n();
     if (new URLSearchParams(location.search).get("login") === "denied") {

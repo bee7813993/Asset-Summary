@@ -222,7 +222,7 @@ def fetch_spot(
     for key in local:
         got_by_key[key] = _safe_spot(key)
     if len(remote) > 1:
-        # 呼び出し元の contextvars（デモ利用者の DB 切替）をワーカーへ引き継ぐ。
+        # 呼び出し元の contextvars（利用者ごとの DB 切替）をワーカーへ引き継ぐ。
         # 1 つの Context に同時に入れるのは 1 スレッドだけなので、キーごとに複製する。
         ctxs = [contextvars.copy_context() for _ in remote]
         with ThreadPoolExecutor(max_workers=min(SPOT_MAX_WORKERS, len(remote))) as pool:

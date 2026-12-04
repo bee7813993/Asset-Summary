@@ -5,7 +5,7 @@
 #
 # 前提:
 # - AS と CS が兄弟ディレクトリに clone されている（または .env の CS_CONTEXT で指定）。
-# - .env に CS_SERVICE_TOKEN / 公開URL / Google OAuth / AS_ALLOWED_EMAILS を設定。
+# - .env に CS_SERVICE_TOKEN / 公開URL / Google OAuth / AS_OWNER_EMAIL を設定。
 # - DNS で AS_HOST / CS_HOST が VM を指しており、80/443 が開いている
 #   （caddy が Let's Encrypt で自動的に TLS 証明書を取得する）。
 # - Google OAuth クライアントのリダイレクト URI に
@@ -32,11 +32,14 @@ services:
       - CS_BASE_URL=http://crypto-summary:8000
       - "CS_PUBLIC_URL=${CS_PUBLIC_URL:?例 https://cs.example.com}"
       - "CS_SERVICE_TOKEN=${CS_SERVICE_TOKEN:?AS-CS 間のサービストークンを設定してください}"
-      # ログインゲート（Google OAuth + メール許可リスト）
+      # ログインゲート（Google OAuth）。オーナーを AS_OWNER_EMAIL に書く
+      # （旧名 AS_ALLOWED_EMAILS に 1 人だけ書いてあってもよい）。他の人は
+      # 設定 → アカウント管理から追加する。どちらも空なら起動を拒否する
+      # （AS_REQUIRE_LOGIN — 公開する構成でゲート無しにしないため）。
       - "AS_BASE_URL=${AS_PUBLIC_URL:?例 https://as.example.com}"
-      - "AS_ALLOWED_EMAILS=${AS_ALLOWED_EMAILS:?ログインを許可する Google メールを設定してください}"
-      # デモ用アカウント。サンプルの /data/demo.db を見る（本物の DB は見えない）
-      - AS_DEMO_EMAILS=${AS_DEMO_EMAILS:-}
+      - AS_OWNER_EMAIL=${AS_OWNER_EMAIL:-}
+      - AS_ALLOWED_EMAILS=${AS_ALLOWED_EMAILS:-}
+      - AS_REQUIRE_LOGIN=1
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       - AS_SECRET_KEY=${AS_SECRET_KEY:-}

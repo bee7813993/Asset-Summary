@@ -1961,8 +1961,47 @@
 
         <section class="card import-section" id="settings-cs-card">
           <h2 data-i18n="cs.cardTitle">Crypto-Summary 連携</h2>
+          <div class="settings-row hidden" id="set-cs-enabled-row">
+            <label class="settings-label" for="set-cs-enabled" data-i18n="cs.enabledLabel">このアカウントで Crypto-Summary 連携を使う</label>
+            <input type="checkbox" id="set-cs-enabled" />
+          </div>
+          <p class="card-hint hidden" id="set-cs-enabled-hint" data-i18n="cs.enabledHint">オフにすると暗号資産の残高を合算せず、Crypto-Summary への問い合わせもしません。</p>
           <div id="settings-cs-status" class="settings-hint"></div>
           <p class="card-hint" data-i18n="cs.envHint">接続先はサーバーの環境変数（CS_BASE_URL / CS_PUBLIC_URL など）で設定します。この画面からは変更できません。</p>
+        </section>
+
+        <!-- アカウント管理（オーナーだけに表示） -->
+        <section class="card import-section hidden" id="settings-users-card">
+          <h2 data-i18n="users.title">アカウント管理</h2>
+          <p class="card-hint" data-i18n="users.hint">ここで追加した Google アカウントは、このアプリにログインして自分専用のデータを使えます。あなたのデータは見えません。</p>
+          <div class="settings-row">
+            <label class="settings-label" for="users-add-email" data-i18n="users.email">メールアドレス</label>
+            <input type="email" id="users-add-email" class="settings-input" placeholder="name@example.com" autocomplete="off" />
+          </div>
+          <div class="settings-row">
+            <label class="settings-label" for="users-add-sample" data-i18n="users.sample">サンプルデータを入れておく</label>
+            <input type="checkbox" id="users-add-sample" />
+          </div>
+          <p class="card-hint" data-i18n="users.sampleHint">架空の口座・銘柄で、過去1年分の資産が入った状態から始まります。画面を見せたり試してもらったりするときに使います。</p>
+          <div class="settings-actions">
+            <button id="users-add-btn" class="settings-save-btn" data-i18n="users.addBtn">追加</button>
+          </div>
+          <div id="users-result" class="settings-result hidden"></div>
+          <div class="table-wrap">
+            <table id="users-table">
+              <thead>
+                <tr>
+                  <th data-i18n="users.thEmail">メールアドレス</th>
+                  <th data-i18n="users.thState">状態</th>
+                  <th data-i18n="users.thAdded">追加日</th>
+                  <th data-i18n="users.thLastLogin">最後のログイン</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <p class="card-hint" data-i18n="users.removeHint">削除するとログインできなくなりますが、その人のデータは残ります。「戻す」か、同じメールアドレスで追加し直すと元に戻ります。</p>
         </section>
       </div>
 

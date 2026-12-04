@@ -314,6 +314,8 @@ DEFAULT_SETTINGS = {
     "default_currency": "JPY",
     # 保有一覧で預金・現金を「A銀行 他N件」の1行に合算する（portfolio.merge_cash_enabled）
     "merge_cash": "1",
+    # Crypto-Summary 連携を使う（利用者ごと。CS の場所は環境変数で全体に決まる）
+    "cs_enabled": "1",
 }
 
 
