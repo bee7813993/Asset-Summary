@@ -35,6 +35,8 @@ services:
       # ログインゲート（Google OAuth + メール許可リスト）
       - "AS_BASE_URL=${AS_PUBLIC_URL:?例 https://as.example.com}"
       - "AS_ALLOWED_EMAILS=${AS_ALLOWED_EMAILS:?ログインを許可する Google メールを設定してください}"
+      # デモ用アカウント。サンプルの /data/demo.db を見る（本物の DB は見えない）
+      - AS_DEMO_EMAILS=${AS_DEMO_EMAILS:-}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       - AS_SECRET_KEY=${AS_SECRET_KEY:-}

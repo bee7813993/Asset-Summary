@@ -4,8 +4,11 @@ Crypto-Summary の web/auth.py を踏襲。ただし AS は単一 DB のまま �
 認証は「メール許可リストによる入場ゲート」であってマルチテナントではない。
 ログインした利用者の Google sub は、Crypto-Summary 連携の X-CS-User に使う。
 
-有効化条件: 環境変数 AS_ALLOWED_EMAILS が設定されていること。
+有効化条件: 環境変数 AS_ALLOWED_EMAILS（または AS_DEMO_EMAILS）が設定されていること。
 未設定なら SessionMiddleware もゲートも登録されず、従来どおり認証なしで動く。
+
+AS_DEMO_EMAILS のアカウントもログインできるが、見えるのはサンプルの DB
+（web/demo.py）。両方に書いたアカウントはデモ扱いになる。
 """
 
 from __future__ import annotations
@@ -18,11 +21,13 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
+from .demo import demo_emails
+
 router = APIRouter()
 
 
 def auth_enabled() -> bool:
-    return bool(os.environ.get("AS_ALLOWED_EMAILS", "").strip())
+    return bool(allowed_emails() or demo_emails())
 
 
 def allowed_emails() -> set[str]:
@@ -31,9 +36,11 @@ def allowed_emails() -> set[str]:
 
 
 def email_allowed(email: str | None) -> bool:
+    """ログインしてよいか（本物の DB を見る人とデモの人の両方）。"""
     if not email:
         return False
-    return email.strip().lower() in allowed_emails()
+    key = email.strip().lower()
+    return key in allowed_emails() or key in demo_emails()
 
 
 DEFAULT_BASE_URL = "http://localhost:8010"

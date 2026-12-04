@@ -55,6 +55,9 @@ services:
       # 同上。空ならアプリ側の既定（http://localhost:8010）が使われる。
       - AS_BASE_URL=${AS_PUBLIC_URL:-}
       - AS_ALLOWED_EMAILS=${AS_ALLOWED_EMAILS:-}
+      # デモ用アカウント。ここに書いた人はサンプルの /data/demo.db を見る
+      # （本物の DB は見えない。初回起動時に作成）。
+      - AS_DEMO_EMAILS=${AS_DEMO_EMAILS:-}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
       - AS_SECRET_KEY=${AS_SECRET_KEY:-}
