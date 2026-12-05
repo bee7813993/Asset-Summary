@@ -7,11 +7,15 @@
 price_source_ref は CoinGecko のコインID（'bitcoin' 等）。シンボル（BTC）は
 重複するためIDを正とする。無料枠は分あたりのリクエスト数が絞られるので、
 スロットルは長めにし、履歴は欠損範囲のみ取得する（他プロバイダと同じ）。
+
+無料枠（API キーなし）の履歴は過去 365 日ぶんまで。それより前を含む範囲を頼むと
+401 が返り、その範囲は何も取れない。取れない古い区間は頼まずに「取得済み」として
+返す — 頼めば毎日同じ 401 を繰り返し、1 年を超える推移の表示で警告が出続けるため。
 """
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -23,6 +27,26 @@ from .base import HistoryResult, WarnFn
 BASE_URL = "https://api.coingecko.com/api/v3"
 
 _THROTTLE_KEY = "coingecko"
+
+# 無料枠で履歴を取れる日数（今日から遡って）
+FREE_HISTORY_DAYS = 365
+# 端の余裕。from を 1 日前にずらして頼むぶんと、UTC と手元の日付のずれを見込む
+_FREE_HISTORY_MARGIN_DAYS = 2
+
+
+def _today() -> date:
+    """今日の日付（テストが差し替える）。"""
+    return date.today()
+
+
+def earliest_history_date(today: date | None = None) -> date:
+    """無料枠で確実に履歴を取れる最も古い日。"""
+    t = today or _today()
+    return t - timedelta(days=FREE_HISTORY_DAYS - _FREE_HISTORY_MARGIN_DAYS)
+
+
+def _epoch(d: date) -> int:
+    return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
 
 # よく使う銘柄の シンボル → CoinGecko ID。UIの候補に出すだけで、
 # ここに無いものは検索APIで引ける。
@@ -145,9 +169,14 @@ def fetch_history(
     client: httpx.Client | None = None,
 ) -> HistoryResult:
     w = warn or _noop
-    # 端の日が落ちないよう前後に余裕を持たせる
-    frm = int(datetime(start.year, start.month, start.day, tzinfo=timezone.utc).timestamp()) - 86400
-    to = int(datetime(end.year, end.month, end.day, tzinfo=timezone.utc).timestamp()) + 86400
+    earliest = earliest_history_date()
+    if end < earliest:
+        # 無料枠では取れない区間。取得済みとして返し、呼び出し側が毎日頼み直さない
+        return HistoryResult({}, currency.upper(), [(start, end)])
+    # 端の日が落ちないよう前後に余裕を持たせる。ただし無料枠の外へは出さない
+    # （1 日でも外れると範囲全体が 401 になる）
+    frm = max(_epoch(max(start, earliest)) - 86400, _epoch(earliest))
+    to = _epoch(end) + 86400
     resp = base.request(
         "GET", f"{BASE_URL}/coins/{coin_id}/market_chart/range", key=_THROTTLE_KEY,
         params={"vs_currency": currency, "from": frm, "to": to},
@@ -165,4 +194,5 @@ def fetch_history(
         w(f"coingecko {coin_id}: 履歴に価格行がありませんでした")
         return HistoryResult()
     prices = {d: p for d, p in prices.items() if start <= d <= end}
+    # 頼まなかった古い区間（無料枠の外）も含めて取得済みにする
     return HistoryResult(prices, currency.upper(), [(start, end)] if prices else [])
