@@ -5715,6 +5715,7 @@ async function loadSettingsPage() {
   _syncCurrencyLabels();
   loadUnlinkedSecurities();
   loadSettingsCsStatus();
+  loadMcpTokens();
   loadUsers();
   // 言語切替などで再表示された場合、保持している判定結果を描き直す
   if (_autolinkSuggestions && _autolinkSuggestions.length) renderAutolinkResults();
@@ -5947,6 +5948,144 @@ function _submitAddUser() {
 document.getElementById("users-add-btn").addEventListener("click", _submitAddUser);
 document.getElementById("users-add-email").addEventListener("keydown", (e) => {
   if (e.key === "Enter") _submitAddUser();
+});
+
+// ---- AI エージェント連携（MCP） ----
+// エージェントごとに接続トークンを発行し、/mcp へ Authorization: Bearer で
+// 送ってもらう。平文のトークンは発行した直後の応答にしか無い（サーバーは
+// ハッシュだけを持つ）ので、その場で見せてコピーしてもらう。
+
+function _mcpEndpoint() {
+  return apiUrl("/mcp");
+}
+
+// クリップボードへ書く。navigator.clipboard は https か localhost でしか使えない
+// ため、http の公開 URL で開いたときは選択してコピーする古い方法に倒す。
+async function _copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      // 下の方法を試す
+    }
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (_) {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+async function _copyFrom(button, text) {
+  const ok = await _copyText(text);
+  const original = button.textContent;
+  button.textContent = ok ? t("mcp.copied") : original;
+  if (!ok) showResult("mcp-result", false, t("mcp.copyFail"));
+  setTimeout(() => { button.textContent = original; }, 1500);
+}
+
+async function loadMcpTokens() {
+  const card = document.getElementById("settings-mcp-card");
+  const tbody = document.querySelector("#mcp-tokens-table tbody");
+  if (!card || !tbody) return;
+  let data;
+  try {
+    data = await fetchJSON("/api/mcp/tokens");
+  } catch (_) {
+    card.classList.add("hidden");
+    return;
+  }
+  // mcp パッケージの無い古い環境では受け口が無いので、カードごと出さない
+  card.classList.toggle("hidden", !data.available);
+  if (!data.available) return;
+  document.getElementById("mcp-endpoint").textContent = _mcpEndpoint();
+  const tokens = data.tokens || [];
+  if (tokens.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">${escapeHtml(t("mcp.none"))}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = "";
+  tokens.forEach((tok) => {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${escapeHtml(tok.label)}</td>
+      <td style="white-space:nowrap"><code class="mcp-code mcp-hint">…${escapeHtml(tok.hint || "")}</code></td>
+      <td style="white-space:nowrap">${escapeHtml(tok.created_at ? fmtDate(tok.created_at) : "—")}</td>
+      <td style="white-space:nowrap">${escapeHtml(tok.last_used_at ? fmtDate(tok.last_used_at) : t("mcp.neverUsed"))}</td>
+      <td class="num"></td>
+    `;
+    tr.lastElementChild.appendChild(_userBtn("delete-btn", t("mcp.revoke"), () => openConfirmDialog(
+      t("mcp.revokeConfirmTitle"),
+      t("mcp.revokeConfirmMsg", { label: tok.label }),
+      async () => {
+        try {
+          await apiCall(`/api/mcp/tokens/${encodeURIComponent(tok.id)}`, "DELETE");
+          showResult("mcp-result", true, t("mcp.revoked", { label: tok.label }));
+        } catch (e) {
+          showResult("mcp-result", false, t("mcp.revokeFail", { error: e.message }));
+        }
+        loadMcpTokens();
+      },
+      t("mcp.revoke")
+    )));
+    tbody.appendChild(tr);
+  });
+}
+
+function _showNewMcpToken(token) {
+  document.getElementById("mcp-new-token-value").textContent = token;
+  document.getElementById("mcp-example").textContent =
+    `claude mcp add --transport http assetsummary ${_mcpEndpoint()} ` +
+    `--header "Authorization: Bearer ${token}" --scope user`;
+  document.getElementById("mcp-new-token").classList.remove("hidden");
+}
+
+async function _issueMcpToken() {
+  const input = document.getElementById("mcp-label");
+  const btn = document.getElementById("mcp-issue-btn");
+  const label = input.value.trim();
+  if (!label) {
+    showResult("mcp-result", false, t("mcp.labelRequired"));
+    input.focus();
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const d = await apiCall("/api/mcp/tokens", "POST", { label });
+    input.value = "";
+    _showNewMcpToken(d.token);
+    showResult("mcp-result", true, t("mcp.issued", { label: d.record.label }));
+    await loadMcpTokens();
+  } catch (e) {
+    showResult("mcp-result", false, t("mcp.issueFail", { error: e.message }));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById("mcp-issue-btn").addEventListener("click", _issueMcpToken);
+document.getElementById("mcp-label").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    _issueMcpToken();
+  }
+});
+document.getElementById("mcp-endpoint-copy").addEventListener("click", (e) => {
+  _copyFrom(e.currentTarget, _mcpEndpoint());
+});
+document.getElementById("mcp-new-token-copy").addEventListener("click", (e) => {
+  _copyFrom(e.currentTarget, document.getElementById("mcp-new-token-value").textContent);
 });
 
 let _showLinkedList = false;  // 「連携済みの銘柄」リストの開閉（ページ再読込で閉じる）

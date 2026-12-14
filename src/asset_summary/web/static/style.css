@@ -345,6 +345,52 @@ tbody tr:hover { background: var(--bg-elev); }
 #settings-cs-status a { word-break: break-all; }
 #settings-cs-card .card-hint { margin-top: 8px; }
 
+/* ---- AI エージェント連携（MCP） ---- */
+#settings-mcp-card .settings-hint { margin: -8px 0 16px; }
+#settings-mcp-card .table-wrap + .card-hint { margin-top: 8px; }
+.mcp-row { margin-bottom: 12px; }
+.mcp-copy-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mcp-copy-row .settings-input { flex: 1 1 240px; max-width: 320px; }
+.mcp-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.mcp-code.mcp-hint { overflow-wrap: normal; }
+/* 発行したトークンは一度しか見せないので、閉じる前に気づくよう枠で目立たせる */
+.mcp-new-token {
+  background: var(--bg-elev);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+#settings-mcp-card .mcp-new-token .settings-hint { margin: 0; }
+.mcp-example {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* ---- 認証 ---- */
 .logout-link {
   display: block; margin-top: 10px; font-size: 12px;

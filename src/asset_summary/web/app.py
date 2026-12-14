@@ -25,7 +25,9 @@ import os
 import sqlite3
 import threading
 import uuid
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
@@ -34,6 +36,7 @@ from typing import Any
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 
 from ..core.models import (
@@ -102,7 +105,8 @@ from ..importers.tx_service import (
 from ..core import sample_data
 from . import auth as as_auth
 from . import userdb
-from .users import UserError, UserRegistry
+from .mcp_tokens import McpTokenError, McpTokenStore
+from .users import UserError, UserRegistry, normalize_email
 
 ZERO = Decimal("0")
 _TWO_DP = Decimal("0.01")
@@ -758,12 +762,31 @@ def _mark_estimated(
             row["estimated"] = True
 
 
+#: MCP のツールを動かしている間だけ、CS へ名乗る利用者 sub を差し替える。
+#: /mcp にはログインのセッションが無いので、トークンの発行時に覚えた sub を使う。
+_mcp_cs_sub: ContextVar[str | None] = ContextVar("as_mcp_cs_sub", default=None)
+
+
+@contextmanager
+def cs_identity(sub: str | None) -> Iterator[None]:
+    """その間だけ _cs_user_sub が sub を返すようにする（空なら通常どおり）。"""
+    token = _mcp_cs_sub.set(sub or None)
+    try:
+        yield
+    finally:
+        _mcp_cs_sub.reset(token)
+
+
 def _cs_user_sub(request: Request | None) -> str | None:
     """CS へ渡す利用者 sub。認証セッションがあればその sub、無ければ env フォールバック。
 
     AS の認証が無効（SessionMiddleware 不在）のときは request.session が
     使えないため、開発用の CS_USER_SUB を使う（CS がシングルユーザーなら不要）。
+    MCP のツールの中では cs_identity で立てた sub を優先する。
     """
+    override = _mcp_cs_sub.get()
+    if override:
+        return override
     if request is not None:
         try:
             user = request.session.get("user")
@@ -1048,6 +1071,9 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
     # 取込先は常にオーナーの DB（切替の効かない専用の Store を渡す）。
     inbox_watcher = InboxWatcher(Store(db_path), db_path)
 
+    # AI エージェント連携（MCP）のサーバー。create_app の最後で作り、lifespan で回す。
+    mcp_state: dict[str, Any] = {"server": None}
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
         # 同じ投信協会ファンドに連携された重複銘柄を起動時に自動統合する。
@@ -1073,7 +1099,14 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             log.exception("重複銘柄の自動統合に失敗しました")
         inbox_watcher.start()
         try:
-            yield
+            async with AsyncExitStack() as stack:
+                # /mcp は SDK のセッションマネージャーが動いていないと要求を処理
+                # できない。/mcp はマウントではなくルートとして置くので、SDK 側の
+                # lifespan は走らない — ここで回す。
+                mcp_server = mcp_state["server"]
+                if mcp_server is not None:
+                    await stack.enter_async_context(mcp_server.session_manager.run())
+                yield
         finally:
             inbox_watcher.stop()
 
@@ -1138,7 +1171,8 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         users = UserRegistry(Path(db_path).resolve().parent)
         app.state.users = users
 
-        # 認証不要で通すパス: 画面の骨組み・静的ファイル・認証フロー・死活監視
+        # 認証不要で通すパス: 画面の骨組み・静的ファイル・認証フロー・死活監視。
+        # /mcp はログインの代わりに MCP 接続トークンで確かめる（mcp_server._BearerGate）。
         _open_paths = ("/static", "/auth/")
 
         @app.middleware("http")
@@ -1148,6 +1182,7 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
                 request.method == "OPTIONS"
                 or p == "/"
                 or p == "/api/health"
+                or p == "/mcp"
                 or any(p.startswith(prefix) for prefix in _open_paths)
             ):
                 return await call_next(request)
@@ -3602,6 +3637,99 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             if c not in SUPPORTED_CURRENCIES:
                 raise HTTPException(status_code=400, detail=f"未対応の通貨です: {c}")
             store.set_setting("default_currency", c)
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # AI エージェント連携（MCP）: 受け口 /mcp と接続トークンの管理
+    # ------------------------------------------------------------------
+    # /mcp は画面と同じハンドラーを呼ぶので、ルートをすべて登録し終えたここで作る。
+    # トークンはオーナーの DB の隣に置く（data/assets.db → data/assets.mcp_tokens.json）。
+    # 検証用の DB を同じフォルダに置いても、本番のトークンが通らないように。
+    mcp_tokens = McpTokenStore(
+        Path(db_path).with_name(Path(db_path).stem + ".mcp_tokens.json")
+    )
+
+    def _mcp_owner(request: Request) -> tuple[str, str | None]:
+        """トークンの持ち主（ログインありならメール、なしなら "local"）と CS の sub。"""
+        if users is None:
+            return ("local", None)
+        user = request.session.get("user") or {}
+        email = normalize_email(user.get("email"))
+        if not email:
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        return (email, user.get("sub") or None)
+
+    def _mcp_resolve(owner: str) -> Store | None:
+        """トークンの持ち主が読む DB（オーナーなら None）。使えない人なら LookupError。
+
+        使うたびに決め直すので、アカウント管理で削除した人のトークンはその時点で
+        通らなくなる。ログインの有無を切り替えたときも、別の人の DB は読ませない。
+        """
+        if users is None:
+            if owner == "local":
+                return None
+            raise LookupError("ログインありの構成で発行したトークンは、ログインなしでは使えません")
+        if as_auth.is_owner(owner):
+            return None
+        row = users.active_by_email(owner)
+        if row is None:
+            raise LookupError("このトークンを発行した利用者は、アカウント管理で削除されています")
+        return users.store_for(row["id"])
+
+    try:
+        from .mcp_server import build_mcp
+    except ImportError as e:  # mcp パッケージが入っていない古い環境
+        log.warning(
+            "MCP は無効です（mcp パッケージがありません: %s）。"
+            "pip install -e . で入れ直すと有効になります。", e,
+        )
+        build_mcp = None
+
+    if build_mcp is not None:
+
+        def _get_endpoint(path: str) -> Any:
+            for route in app.routes:
+                if isinstance(route, APIRoute) and route.path == path and "GET" in route.methods:
+                    return route.endpoint
+            raise RuntimeError(f"MCP が使う GET {path} がありません")
+
+        mcp_server, mcp_endpoint = build_mcp(
+            tokens=mcp_tokens,
+            resolve=_mcp_resolve,
+            store=store,
+            endpoint=_get_endpoint,
+            cs_identity=cs_identity,
+        )
+        mcp_state["server"] = mcp_server
+        # マウントではなくルートとして置く（/mcp → /mcp/ のリダイレクトを出さない）。
+        app.add_route(
+            "/mcp", mcp_endpoint, methods=["GET", "POST", "DELETE"], include_in_schema=False
+        )
+
+    @app.get("/api/mcp/tokens")
+    def api_mcp_tokens(request: Request) -> dict[str, Any]:
+        owner, _sub = _mcp_owner(request)
+        return {"available": build_mcp is not None, "tokens": mcp_tokens.list(owner)}
+
+    @app.post("/api/mcp/tokens")
+    def api_mcp_token_issue(
+        request: Request, payload: dict[str, Any] = Body(...)
+    ) -> dict[str, Any]:
+        """トークンを発行する。平文を返すのはこの応答だけ（保存するのはハッシュ）。"""
+        if build_mcp is None:
+            raise HTTPException(status_code=503, detail="このサーバーでは MCP が無効です")
+        owner, sub = _mcp_owner(request)
+        try:
+            token, record = mcp_tokens.issue(owner, str(payload.get("label") or ""), cs_sub=sub)
+        except McpTokenError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        return {"token": token, "record": record}
+
+    @app.delete("/api/mcp/tokens/{token_id}")
+    def api_mcp_token_revoke(request: Request, token_id: str) -> dict[str, Any]:
+        owner, _sub = _mcp_owner(request)
+        if not mcp_tokens.revoke(owner, token_id):
+            raise HTTPException(status_code=404, detail="トークンが見つかりません")
         return {"ok": True}
 
     return app
