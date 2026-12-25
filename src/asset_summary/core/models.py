@@ -171,6 +171,10 @@ POSITION_MOVING_TX = (
 )
 
 
+# 保有数の変化から補った取引（core/implied.py）の origin。DB には保存しない。
+IMPLIED_ORIGIN = "implied"
+
+
 class Coverage(str, Enum):
     """取引履歴がその保有をどこまで説明できているか。"""
 
@@ -200,7 +204,7 @@ class Transaction(BaseModel):
     currency: str = "JPY"
     lot_label: str | None = None         # 特定 / 一般 / NISA 等
     note: str | None = None
-    origin: str = "broker_csv"           # broker_csv | manual
+    origin: str = "broker_csv"           # broker_csv | manual | implied（保存しない）
     broker_ref: str | None = None        # 約定番号・注文番号（あれば同一性の決め手）
     batch_id: str | None = None
     raw: dict[str, Any] = Field(default_factory=dict)

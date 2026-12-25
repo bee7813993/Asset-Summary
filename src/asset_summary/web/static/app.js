@@ -3103,7 +3103,7 @@ document.getElementById("import-commit-btn").addEventListener("click", async () 
     const done = t("import.commitDone", {
       created: d.created, updated: d.updated, zeroed: d.zeroed,
       date: d.snapshot_date || asOf,
-    });
+    }) + impliedTradesNote(d.implied);
     showResult("import-commit-result", true, done + autolinkNote(d.autolink, d.warnings));
     _importPreview = null;
     document.getElementById("import-preview").classList.add("hidden");
@@ -3118,6 +3118,15 @@ document.getElementById("import-commit-btn").addEventListener("click", async () 
     btn.textContent = origText;
   }
 });
+
+/** 取込で見つかった、取引履歴に無い保有数の変化（みなし取引）の件数。 */
+function impliedTradesNote(counts) {
+  const kinds = Object.entries(counts || {});
+  if (!kinds.length) return "";
+  return ` / ${t("import.implied", {
+    kinds: kinds.map(([kind, n]) => `${txTypeLabel(kind)} ${n}`).join("・"),
+  })}`;
+}
 
 async function loadImportHistory() {
   const tbody = document.querySelector("#import-history-table tbody");
@@ -4026,15 +4035,24 @@ function renderCostBasisCard(data, secCur, currency) {
   };
   // 今は持っていない口座（移管・売却で 0）は、いまの保有を説明していないので外す
   const held = (g) => Number(g.covered_quantity || 0) + Number(g.residual_quantity || 0) > 0;
+  // みなし取引（取込の保有数の変化から補った分）が入っていると、「取引履歴が
+  // すべて説明している」とは言えない。文を替えて、その件数と数量を添える
+  const impliedKeys = { full: "tx.explainFullImplied", partial: "tx.explainPartialImplied" };
   const explains = groups
     .filter((g) => explainKeys[g.coverage] && !g.transferred_to && held(g))
-    .map((g) => ({
-      account: g.account || "",
-      text: t(explainKeys[g.coverage], {
+    .map((g) => {
+      const key = (g.implied && impliedKeys[g.coverage]) || explainKeys[g.coverage];
+      const parts = [t(key, {
         covered: fmtAmount(g.covered_quantity, _secQtyDigits),
         residual: fmtAmount(g.residual_quantity, _secQtyDigits),
-      }),
-    }));
+      })];
+      if (g.implied) {
+        parts.push(t("tx.explainImplied", {
+          n: g.implied.count, qty: fmtAmount(g.implied.bought, _secQtyDigits),
+        }));
+      }
+      return { account: g.account || "", text: parts.join(_lang === "en" ? " " : "") };
+    });
   const explain = document.getElementById("cb-explain");
   explain.innerHTML = explains.every((e) => e.text === explains[0].text)
     ? escapeHtml(explains.length ? explains[0].text : "")
@@ -4043,6 +4061,16 @@ function renderCostBasisCard(data, secCur, currency) {
   const warnings = groups.flatMap((g) => (g.warnings || []).map((w) => w.message));
   renderWarningsInto(document.getElementById("cb-warnings"), warnings);
   document.getElementById("cb-warnings").classList.toggle("hidden", !warnings.length);
+}
+
+/** みなし取引の印の説明: いつの間の変化か・単価の出どころ・取引履歴を取り込むとどうなるか。 */
+function _impliedTxTitle(tx) {
+  const parts = [t("tx.impliedTitle", { from: tx.implied.from || "", to: tx.trade_date })];
+  if (tx.tx_type === "sell") parts.push(t("tx.impliedNoPrice"));
+  else if (tx.implied.basis === "mf_cost") parts.push(t("tx.impliedMfCost"));
+  else if (tx.implied.basis === "price") parts.push(t("tx.impliedPrice"));
+  parts.push(t("tx.impliedReplace"));
+  return parts.join(_lang === "en" ? " " : "");
 }
 
 async function loadTransactionHistory(securityId, secCur, currency, append) {
@@ -4056,12 +4084,18 @@ async function loadTransactionHistory(securityId, secCur, currency, append) {
     _txHistCtx = { securityId, secCur, currency };
     _txHistoryOffset = 0;
   }
+  const badge = (tx) => {
+    if (tx.origin === "manual") {
+      return ` <span class="ref-badge" title="${escapeHtml(tx.note || "")}">${t("tx.manualBadge")}</span>`;
+    }
+    if (!tx.implied) return "";
+    return ` <span class="ref-badge" title="${escapeHtml(_impliedTxTitle(tx))}">${t("tx.impliedBadge")}</span>`;
+  };
   const makeRow = (tx) => {
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td>${escapeHtml(tx.trade_date)}</td>
-      <td>${escapeHtml(txTypeLabel(tx.tx_type))}${tx.origin === "manual"
-        ? ` <span class="ref-badge" title="${escapeHtml(tx.note || "")}">${t("tx.manualBadge")}</span>` : ""}</td>
+      <td>${escapeHtml(txTypeLabel(tx.tx_type))}${badge(tx)}</td>
       <td>${escapeHtml(tx.account || "")}</td>
       <td class="num">${fmtAmount(tx.quantity, _secQtyDigits)}</td>
       <td class="num">${fmtPrice(tx.unit_price, secCur)}</td>

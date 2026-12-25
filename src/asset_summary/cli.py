@@ -69,6 +69,7 @@ def import_cmd(
 
     from .core.store import Store
     from .importers.service import build_preview, commit_batch
+    from .importers.tx_service import describe_implied, refresh_after_holdings_change
 
     store = Store(ctx.obj["db_path"])
     if as_of is None:
@@ -87,16 +88,21 @@ def import_cmd(
     console.print(f"差分: {diff_counts}")
     if not yes:
         click.confirm(f"基準日 {as_of} で取り込みますか?", abort=True)
+    as_of_date = datetime.strptime(as_of, "%Y-%m-%d").date()
     result = commit_batch(
         store,
         preview["batch_id"],
-        as_of_date=datetime.strptime(as_of, "%Y-%m-%d").date(),
+        as_of_date=as_of_date,
         include_sections=None,
         include_crypto=include_crypto,
     )
     console.print(
         f"[green]取込完了[/green]: 新規{result['created']} 更新{result['updated']}"
     )
+    warnings: list[str] = []
+    trades = refresh_after_holdings_change(store, warnings, as_of=as_of_date)
+    for line in filter(None, [describe_implied(trades), *warnings]):
+        console.print(line)
 
 
 @cli.command()
