@@ -184,7 +184,7 @@ ChatGPT（Web）は OAuth か認証なしのサーバーにしか接続できな
 | `get_portfolio_history` | 評価額と取得原価の日次推移 | `range`, `scope`, `currency` | `GET /api/portfolio-history` |
 | `search_securities` | 登録済みの銘柄（保有していないものも） | `query`, `asset_class` | `GET /api/securities` |
 | `get_security` | 1 銘柄の口座別の保有・推移・タグ。`cs:BTC` のような id なら CS のコイン詳細 | `security_id`, `range`, `currency` | `GET /api/security/{id}` / `GET /api/crypto-summary/asset/{sym}` |
-| `list_security_transactions` | 1 銘柄の取引履歴（100 件ずつ） | `security_id`, `page`, `order` | `GET /api/securities/{id}/transactions` |
+| `list_security_transactions` | 1 銘柄の取引履歴（100 件ずつ）。`origin` が `implied` の行は、取引履歴に無い保有数の変化から補ったみなし取引 | `security_id`, `page`, `order` | `GET /api/securities/{id}/transactions` |
 | `get_tag_breakdown` | タグ別の集計（配分率で按分） | `currency` | `GET /api/tag-summary` |
 | `get_tag_holdings` | 1 タグの保有と計上率 | `tag`, `currency` | `GET /api/tags/{id}/holdings` |
 | `list_portfolios` | Myポートフォリオの一覧 | `currency` | `GET /api/portfolios` |

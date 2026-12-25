@@ -415,6 +415,9 @@ def build_mcp(
         """Buy/sell, deposit and other transactions of one security, 100 per page.
 
         total is the number of transactions; ask for the next page while page * 100 < total.
+        origin "implied" marks a trade assumed from a change in the holding between two imports
+        because no recorded transaction explains it: its date is the import date, its unit price is
+        an estimate (null for sales), and importing the broker's history replaces it.
         """
         return as_user(
             ctx,

@@ -860,6 +860,8 @@ def test_import_pdf_preview_and_commit(client, monkeypatch):
         "snapshot_date": "2026-08-01",
         # 新規銘柄が無いので自動連携は何もしない（投信協会へは照会しない）
         "autolink": {"attempted": 0, "linked": [], "unresolved": []},
+        # 保有数の変化が無いので、みなし取引も無い
+        "implied": {},
         "warnings": [],
     }
     # as_of 不正は 400

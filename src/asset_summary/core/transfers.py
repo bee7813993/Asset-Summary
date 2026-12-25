@@ -53,7 +53,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
 
-from .cost_basis import QTY_EPSILON, ZERO, _ordered, _quantity_step
+from .cost_basis import QTY_EPSILON, ZERO, _quantity_step, in_trade_order
 from .models import HoldingSnapshot, Transaction, TxType
 
 # 同じ口座の入庫と相殺する範囲（NISA → 特定の払出が別の日に入庫される）
@@ -204,7 +204,7 @@ def ledger_transfer_outs(transactions: Sequence[Transaction]) -> list[TransferOu
 
     out: list[TransferOut] = []
     for (account_id, security_id), txs in groups.items():
-        txs = _ordered(txs)
+        txs = in_trade_order(txs)
         net: dict[date, Decimal] = {}
         costs: dict[date, list[tuple[Decimal, Decimal | None]]] = {}
         for t in txs:
@@ -370,7 +370,7 @@ def _arrival(
             )
         backdated = prior
 
-    rows = _ordered([*backdated, *moved])
+    rows = in_trade_order([*backdated, *moved])
     if rows:
         return Arrival(
             out.security_id, account_id,
@@ -388,7 +388,7 @@ def _arrival(
     steps = [t for t in txs if t.trade_date >= lo and _quantity_step(t) is not None]
     first_tx = min((t.trade_date for t in steps), default=None)
     if first_tx is not None and (first_snap is None or first_tx < first_snap):
-        day = _ordered([t for t in steps if t.trade_date == first_tx])
+        day = in_trade_order([t for t in steps if t.trade_date == first_tx])
         return Arrival(
             out.security_id, account_id, first_tx, first_tx,
             quantity=_running_balance(day).get(first_tx, ZERO), avg_cost=None,
@@ -406,7 +406,7 @@ def _quantity_on(day: date, txs: Sequence[Transaction], snaps: Sequence[HoldingS
     on_day = [s for s in snaps if s.as_of_date == day]
     if on_day:
         return {d: q for d, q, _c in _totals_by_date(snaps)}[day]
-    return _running_balance(_ordered(t for t in txs if t.trade_date <= day)).get(day, ZERO)
+    return _running_balance(in_trade_order(t for t in txs if t.trade_date <= day)).get(day, ZERO)
 
 
 def _cost_match(carried: Decimal | None, avg_cost: Decimal | None) -> bool | None:

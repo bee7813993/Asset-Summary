@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Iterable, Sequence
 
+from ..core import implied
 from ..core.cost_basis import CostWarning, GroupResult, reconcile_all
 from ..core.models import (
     AssetClass,
@@ -1604,9 +1605,10 @@ def _dec(value: Any) -> Decimal | None:
 
 
 def _reconcile_store(
-    store: Store, batch_id: str | None
+    store: Store, batch_id: str | None, trades: list[Transaction] | None = None
 ) -> tuple[list[GroupResult], list[CostWarning], dict[int, Security]]:
-    transactions = store.list_transactions()
+    trades = implied.load(store) if trades is None else trades
+    transactions = [*store.list_transactions(), *trades]
     lots = store.current_holdings()
     securities = store.securities_by_id()
     results, warnings = reconcile_all(transactions, lots, securities)
@@ -1617,8 +1619,9 @@ def _reconcile_store(
 def recompute_cost_basis(store: Store, batch_id: str | None = None) -> dict[str, Any]:
     """台帳とスナップショットを突き合わせ、取得原価を書き直す。
 
-    holding_cost_basis は transactions から常に再生成できる派生値なので、
-    いつ呼んでも冪等。バッチの巻き戻し後にも呼べばよい。
+    holding_cost_basis は transactions とスナップショットから常に再生成できる
+    派生値なので、いつ呼んでも冪等。どちらかが動いたら（取込・巻き戻し・手動の
+    登録と削除）必ず呼ぶ — 呼ばないと、買い増す前の取得単価が増えた数量に掛かる。
     """
     results, warnings, _ = _reconcile_store(store, batch_id)
 
@@ -1630,6 +1633,39 @@ def recompute_cost_basis(store: Store, batch_id: str | None = None) -> dict[str,
         "warnings": [w.message for w in warnings]
         + [w.message for r in results for w in r.warnings],
     }
+
+
+def refresh_after_holdings_change(
+    store: Store, warnings: list[str], as_of: date | None = None
+) -> dict[str, int]:
+    """保有数の記録（スナップショット）が動いたあとの再計算。
+
+    返値は as_of の取込で見つかったみなし取引の件数（種類ごと）。
+    呼び出し元の操作はもう済んでいるので、失敗しても警告にとどめる。突合の警告は
+    返さない（取込のたびに同じ警告が並ぶ。銘柄詳細のカードには出ている）。
+    """
+    counts: dict[str, int] = {}
+    try:
+        trades = implied.load(store)
+        _reconcile_store(store, None, trades)
+    except Exception as e:  # noqa: BLE001
+        warnings.append(f"取得原価の再計算に失敗しました: {e}")
+        return counts
+    for t in trades:
+        if t.trade_date == as_of:
+            counts[t.tx_type.value] = counts.get(t.tx_type.value, 0) + 1
+    return counts
+
+
+_IMPLIED_LABELS = {"buy": "買付", "sell": "売却", "split": "分割・併合"}
+
+
+def describe_implied(counts: dict[str, int]) -> str:
+    """みなし取引の件数を1行の日本語にする（受信フォルダのイベント・CLI 用）。"""
+    if not counts:
+        return ""
+    parts = [f"{_IMPLIED_LABELS.get(k, k)} {n} 件" for k, n in sorted(counts.items())]
+    return "取引履歴に無い保有数の変化をみなし取引にしました: " + "、".join(parts)
 
 
 def recompute_for_securities(store: Store, security_ids: Iterable[int]) -> list[str]:
@@ -1727,7 +1763,8 @@ def _cost_basis_row(r: GroupResult) -> dict[str, Any]:
 def cost_basis_events(store: Store, security_id: int) -> list[dict[str, Any]]:
     """銘柄詳細用のロット内訳（期首ロットを含むタイムライン）。"""
     transactions = [
-        t for t in store.list_transactions(security_id=security_id)
+        *store.list_transactions(security_id=security_id),
+        *implied.load(store, security_id),
     ]
     lots = [h for h in store.current_holdings() if h.security_id == security_id]
     securities = store.securities_by_id()

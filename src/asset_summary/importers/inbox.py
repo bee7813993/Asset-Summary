@@ -37,6 +37,7 @@ from typing import Any
 from ..core.store import Store
 from .autolink import autolink_new_funds, describe as describe_autolink
 from .service import DuplicateImportError, build_preview, commit_batch
+from .tx_service import describe_implied, refresh_after_holdings_change
 
 log = logging.getLogger("asset_summary.inbox")
 
@@ -192,12 +193,18 @@ def process_pdf(store: Store, data: bytes, path: Path) -> dict[str, Any]:
     warnings: list[str] = []
     autolink = autolink_new_funds(store, result.get("new_security_ids") or [], warnings)
 
+    trades = refresh_after_holdings_change(
+        store, warnings, as_of=date.fromisoformat(as_of_iso)
+    )
+
     parts: list[str] = []
     if excluded:
         parts.append(f"低信頼マッチのため {excluded} 行を除外しました（必要なら手動取込で確認）")
     note = describe_autolink(autolink)
     if note:
         parts.append(note)
+    if trades:
+        parts.append(describe_implied(trades))
     parts.extend(warnings)
     return _event(
         "committed",

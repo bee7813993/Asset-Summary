@@ -55,6 +55,7 @@ from ..core import (
     cost_basis,
     crypto_summary_client,
     fund_autolink,
+    implied,
     portfolio,
     price_store,
     re_index,
@@ -100,6 +101,7 @@ from ..importers.tx_service import (
     cost_basis_events,
     recompute_cost_basis,
     recompute_for_securities,
+    refresh_after_holdings_change,
     remap_tx_preview,
 )
 from ..core import sample_data
@@ -449,10 +451,6 @@ def _price_hint(value: Decimal | None) -> str | None:
     return text.rstrip("0").rstrip(".") if "." in text else text
 
 
-# 売買という形を取らない資産（残高・記載評価額で持つ）。取引の登録を案内しない
-_NO_TRADE_CLASSES = {AssetClass.CASH, AssetClass.POINT, AssetClass.PENSION, AssetClass.REAL_ESTATE}
-
-
 def _carried_back(
     sec: Any,
     snaps: list[HoldingSnapshot],
@@ -474,7 +472,8 @@ def _carried_back(
     消えない口座×銘柄（ロットごとに記録の始まる日が違う・取引履歴が記録と合わない）と、
     移管先（残りは transfer_remainders で別に断る）は出さない。
     """
-    if sec is None or sec.asset_class in _NO_TRADE_CLASSES:
+    # 売買という形を取らない資産（残高・記載評価額で持つ）には取引の登録を案内しない
+    if sec is None or sec.asset_class in implied.NO_TRADE_CLASSES:
         return []
     by_group: dict[tuple[int, int], list[HoldingSnapshot]] = {}
     for s in snaps:
@@ -547,6 +546,25 @@ def _ser_transaction(tx: Any, accounts: dict[int, Any]) -> dict[str, Any]:
         "note": tx.note,
         "origin": tx.origin,
         "batch_id": tx.batch_id,
+        # みなし取引（取込の保有数の変化から補ったもの。台帳には無いので id は null）:
+        # from は変化の前の取込日、basis は単価の出どころ（core/implied.py）
+        "implied": (
+            {"from": tx.raw.get("from"), "basis": tx.raw.get("basis")}
+            if cost_basis.is_implied(tx) else None
+        ),
+    }
+
+
+def _implied_summary(trades: list[Any], account_id: int) -> dict[str, Any] | None:
+    """口座のみなし取引の件数と、みなし買付の数量の合計（無ければ None）。"""
+    own = [t for t in trades if t.account_id == account_id]
+    if not own:
+        return None
+    buys = [t for t in own if t.tx_type == TxType.BUY]
+    return {
+        "count": len(own),
+        "buys": len(buys),
+        "bought": _s(sum((t.quantity for t in buys), ZERO)),
     }
 
 
@@ -1767,14 +1785,18 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             origin="manual",
         )
         store.upsert_snapshot(snap)
-        return {"ok": True}
+        warnings: list[str] = []
+        refresh_after_holdings_change(store, warnings)
+        return {"ok": True, "warnings": warnings}
 
     @app.delete("/api/holdings/{snapshot_id}")
     def api_holding_delete(snapshot_id: int) -> dict[str, Any]:
         if store.get_snapshot(snapshot_id) is None:
             raise HTTPException(status_code=404, detail="スナップショットが見つかりません")
         store.delete_snapshot(snapshot_id)
-        return {"ok": True}
+        warnings: list[str] = []
+        refresh_after_holdings_change(store, warnings)
+        return {"ok": True, "warnings": warnings}
 
     # ------------------------------------------------------------------
     # 不動産価格指数
@@ -1997,8 +2019,16 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
                 scope_txs, sec_snaps, store.list_transfer_links(security_id=sid)
             )
             transfer_links = moves.links
+            # 取込の途中で現れた・増えた保有は、その日に買ったものとして数える
+            known_txs = [
+                *scope_txs,
+                *implied.infer(
+                    scope_txs, sec_snaps, secs,
+                    account_days=implied.mf_days(snapshots), moves=moves,
+                ),
+            ]
             quantity_paths = cost_basis.quantity_paths(
-                scope_txs, sec_snaps, transfer_links
+                known_txs, sec_snaps, transfer_links
             ) or None
             # 移管先の最初の記録が、移ってきた数量より多い。残りはいつからあったか
             # 判らないので、移管より前から持っていた分として遡って描く（破線）。
@@ -2021,7 +2051,7 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
                 (c.arrival.account_id, sid) for _out, cands in moves.unresolved for c in cands
             }
             carried_back = _carried_back(
-                secs.get(sid), sec_snaps, scope_txs, quantity_paths or {}, not_bought,
+                secs.get(sid), sec_snaps, known_txs, quantity_paths or {}, not_bought,
                 store.list_cost_basis(security_id=sid), accounts,
             )
 
@@ -2200,10 +2230,15 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
 
         # 移管で出ていった口座（今は持っていない）には移管先を添える。取得原価の
         # カードで、その口座の履歴が「いまの保有を説明している」と読めないように
+        ledger = store.list_transactions(security_id=security_id)
+        snapshots = store.all_snapshots()
+        sec_snaps = [s for s in snapshots if s.security_id == security_id]
         moves = transfers.resolve(
-            store.list_transactions(security_id=security_id),
-            [s for s in store.all_snapshots() if s.security_id == security_id],
-            store.list_transfer_links(security_id=security_id),
+            ledger, sec_snaps, store.list_transfer_links(security_id=security_id)
+        )
+        implied_trades = implied.infer(
+            ledger, sec_snaps, {security_id: sec},
+            account_days=implied.mf_days(snapshots), moves=moves,
         )
         moved_out: dict[int, Any] = {}
         for link in moves.links:
@@ -2211,7 +2246,11 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
                 moved_out[link.from_account_id] = link
         cost_basis = []
         for b in basis_by_account.values():
-            row = {**b, "account": _acct_display(accounts.get(b["account_id"]))}
+            row = {
+                **b,
+                "account": _acct_display(accounts.get(b["account_id"])),
+                "implied": _implied_summary(implied_trades, b["account_id"]),
+            }
             link = moved_out.get(b["account_id"])
             held = _to_dec_or_zero(b.get("covered_quantity")) + _to_dec_or_zero(
                 b.get("residual_quantity")
@@ -2225,16 +2264,15 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
                     if not (isinstance(w, dict) and w.get("code") == "CLOSED_POSITION")
                 ]
             cost_basis.append(row)
-        tx_count = store.count_transactions(security_id=security_id)
+        tx_count = len(ledger) + len(implied_trades)
 
         end = date.today()
         # ALL はこの銘柄の最初の記録・約定まで（評価額・保有数の推移と同じ範囲にそろえる）
-        first_tx = store.list_transactions(security_id=security_id, limit=1)
         start = _range_start(
             range_key,
-            [s for s in store.all_snapshots() if s.security_id == security_id],
+            sec_snaps,
             end,
-            first_trade=first_tx[0].trade_date if first_tx else None,
+            first_trade=ledger[0].trade_date if ledger else None,
         )
         if sec.price_source_status == PriceSourceStatus.LINKED:
             try:
@@ -2360,8 +2398,10 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         autolink = _autolink_new_funds(
             store, result.get("new_security_ids") or [], warnings
         )
+        trades = refresh_after_holdings_change(store, warnings, as_of=as_of)
         return {
             "ok": True,
+            "implied": trades,
             "created": result.get("created", 0),
             "updated": result.get("updated", 0),
             "zeroed": result.get("zeroed", 0),
@@ -2467,17 +2507,25 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         offset: int = Query(0, ge=0),
         order: str = Query("asc", pattern="^(asc|desc)$"),
     ) -> dict[str, Any]:
-        """銘柄の取引履歴。order=desc で新しい順（ページ送りもその順で）。"""
+        """銘柄の取引履歴。order=desc で新しい順（ページ送りもその順で）。
+
+        取引履歴に無い保有数の変化は、みなし取引（origin="implied"）として混ぜて返す。
+        """
         if store.get_security(security_id) is None:
             raise HTTPException(status_code=404, detail="銘柄が見つかりません")
         accounts = {a.id: a for a in store.list_accounts()}
-        txs = store.list_transactions(
-            security_id=security_id, limit=limit, offset=offset,
-            descending=order == "desc",
-        )
+        # みなし取引は保存していないので、混ぜて並べてからページに切る
+        txs = cost_basis.in_trade_order([
+            *store.list_transactions(security_id=security_id),
+            *implied.load(store, security_id),
+        ])
+        if order == "desc":
+            txs.reverse()
         return {
-            "transactions": [_ser_transaction(t, accounts) for t in txs],
-            "total": store.count_transactions(security_id=security_id),
+            "transactions": [
+                _ser_transaction(t, accounts) for t in txs[offset:offset + limit]
+            ],
+            "total": len(txs),
             "warnings": [],
             "generated_at": _utcnow_iso(),
         }
@@ -2602,7 +2650,8 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
             "transaction": _ser_transaction(store.get_transaction(tx_id), accounts),
             "price_filled_from": price_from,
             "chart_status": cost_basis.quantity_path_status(
-                store.list_transactions(security_id=sec.id), snaps, account.id, sec.id
+                [*store.list_transactions(security_id=sec.id), *implied.load(store, sec.id)],
+                snaps, account.id, sec.id,
             ),
             "first_snapshot": min(s.as_of_date for s in group).isoformat() if group else None,
             "warnings": warnings,
@@ -2762,7 +2811,9 @@ def create_app(db_path: str = "data/assets.db") -> FastAPI:
         if store.get_batch(batch_id) is None:
             raise HTTPException(status_code=404, detail="バッチが見つかりません")
         deleted = store.delete_batch(batch_id)
-        return {"ok": True, "deleted": deleted}
+        warnings: list[str] = []
+        refresh_after_holdings_change(store, warnings)
+        return {"ok": True, "deleted": deleted, "warnings": warnings}
 
     # ------------------------------------------------------------------
     # fund search / prices / settings

@@ -49,7 +49,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Iterable, Sequence
 
-from .models import Coverage, HoldingSnapshot, Security, Transaction, TxType
+from .models import (
+    IMPLIED_ORIGIN,
+    Coverage,
+    HoldingSnapshot,
+    Security,
+    Transaction,
+    TxType,
+)
 
 if TYPE_CHECKING:
     from .transfers import TransferLink
@@ -143,10 +150,18 @@ class GroupResult:
     tx_count: int = 0
     first_tx_date: date | None = None
     last_tx_date: date | None = None
+    # みなし取引（core/implied.py）を含むか、その単価が取込日の価格での代用か
+    implied: bool = False
+    implied_priced: bool = False
     warnings: list[CostWarning] = field(default_factory=list)
 
     @property
     def applies_to_pl(self) -> bool:
+        # みなし買付だけの保有は、単価を MF の平均取得単価から逆算しているので MF と
+        # 同じ値にしかならない。価格で代用した単価は実際の買値ではない。どちらも
+        # MF の値を置き換えない
+        if self.implied and (not self.tx_count or self.implied_priced):
+            return False
         return (
             self.coverage is Coverage.FULL
             and self.avg_cost is not None
@@ -216,10 +231,16 @@ def _split_ratio(tx: Transaction) -> Decimal | None:
     return None
 
 
-def _ordered(txs: Iterable[Transaction]) -> list[Transaction]:
+def is_implied(tx: Transaction) -> bool:
+    """保有数の変化から補った取引か（取引履歴の行ではない）。"""
+    return tx.origin == IMPLIED_ORIGIN
+
+
+def in_trade_order(txs: Iterable[Transaction]) -> list[Transaction]:
+    """約定日の順（同じ日は登録順）。みなし取引は同じ日の取引履歴の行のあとに置く。"""
     return sorted(
         txs,
-        key=lambda t: (t.trade_date, t.id if t.id is not None else 0),
+        key=lambda t: (t.trade_date, is_implied(t), t.id if t.id is not None else 0),
     )
 
 
@@ -262,7 +283,7 @@ def reconcile_group(
     )
 
     usable: list[Transaction] = []
-    for tx in _ordered(txs):
+    for tx in in_trade_order(txs):
         if tx.trade_date > anchor.as_of_date:
             result.warnings.append(
                 CostWarning(
@@ -287,10 +308,27 @@ def reconcile_group(
             return result
         usable.append(tx)
 
-    result.tx_count = len(usable)
-    if usable:
-        result.first_tx_date = usable[0].trade_date
-        result.last_tx_date = usable[-1].trade_date
+    ledger = [t for t in usable if not is_implied(t)]
+    result.tx_count = len(ledger)
+    if ledger:
+        result.first_tx_date = ledger[0].trade_date
+        result.last_tx_date = ledger[-1].trade_date
+    result.implied = len(ledger) < len(usable)
+    result.implied_priced = any(
+        is_implied(t) and t.tx_type is TxType.BUY and t.raw.get("basis") != "mf_cost"
+        for t in usable
+    )
+    sold = [t for t in usable if is_implied(t) and t.tx_type is TxType.SELL]
+    if sold:
+        result.warnings.append(
+            CostWarning(
+                "IMPLIED_SELL",
+                "取引履歴に売却の記録が無いため、保有数の減少から売却とみなした分が"
+                f"あります（{'、'.join(t.trade_date.isoformat() for t in sold)}）。"
+                "売却額が判らないので実現損益には入れていません",
+                {"dates": [t.trade_date.isoformat() for t in sold]},
+            )
+        )
 
     result.income_total = sum(
         (_abs(t.net_amount) for t in usable if t.tx_type is TxType.DIVIDEND), ZERO
@@ -452,7 +490,8 @@ def _replay(
                     quantity=qty,
                     unit_cost=tx.unit_price,
                     amount=cost,
-                    note="再投資" if tx.tx_type is TxType.REINVEST else None,
+                    note="再投資" if tx.tx_type is TxType.REINVEST
+                    else "みなし買付" if is_implied(tx) else None,
                 )
             )
         elif tx.tx_type in (TxType.SELL, TxType.TRANSFER_OUT):
@@ -474,7 +513,8 @@ def _replay(
             gain = proceeds - fee - removed
             q -= qty
             pool -= removed
-            if tx.tx_type is TxType.SELL:
+            # みなし売却は代金が判らない。0 円で売ったことにすると全額が損失に化ける
+            if tx.tx_type is TxType.SELL and not is_implied(tx):
                 has_sale = True
                 realized_total += gain
                 result.realized.append(
@@ -494,8 +534,9 @@ def _replay(
                     kind="sell",
                     quantity=-qty,
                     unit_cost=tx.unit_price,
-                    amount=proceeds,
-                    note="出庫" if tx.tx_type is TxType.TRANSFER_OUT else None,
+                    amount=None if is_implied(tx) else proceeds,
+                    note="出庫" if tx.tx_type is TxType.TRANSFER_OUT
+                    else "みなし売却" if is_implied(tx) else None,
                 )
             )
         elif tx.tx_type is TxType.SPLIT:
@@ -551,10 +592,16 @@ def _acquired_on(
     「いちばん古い取得日」ではない。MF PDF が取得日をすでに持っている
     （holding_snapshots.raw の meta.acquired_on）ので、そちらを使う。
     """
-    buys = [t.trade_date for t in txs
-            if t.tx_type in (TxType.BUY, TxType.REINVEST, TxType.TRANSFER_IN)]
-    if result.coverage is Coverage.FULL and buys:
-        return (min(buys), "csv")
+    incoming = [t for t in txs
+                if t.tx_type in (TxType.BUY, TxType.REINVEST, TxType.TRANSFER_IN)]
+    buys = [t.trade_date for t in incoming if not is_implied(t)]
+    first = min(incoming, key=lambda t: t.trade_date, default=None)
+    if result.coverage is Coverage.FULL and first is not None:
+        if not is_implied(first):
+            return (first.trade_date, "csv")
+        # みなし買付の日付は「取込で気づいた日」。MF が取得日を持っていればそちらが正しい
+        if anchor.mf_acquired_on is None:
+            return (first.trade_date, IMPLIED_ORIGIN)
     if anchor.mf_acquired_on is not None:
         return (anchor.mf_acquired_on, "mf_raw")
     if buys:
@@ -586,12 +633,14 @@ def reconcile_closed(
     )
     result = reconcile_group(txs, anchor)
     if result.coverage is Coverage.FULL and abs(result.residual_quantity) <= QTY_EPSILON:
-        result.warnings.append(
-            CostWarning(
-                "CLOSED_POSITION",
-                "スナップショットに無い銘柄です（取込前に売却済みとみなしました）",
+        # みなし売却で売り切ったものは、その警告（IMPLIED_SELL）で伝えている
+        if not any(w.code == "IMPLIED_SELL" for w in result.warnings):
+            result.warnings.append(
+                CostWarning(
+                    "CLOSED_POSITION",
+                    "スナップショットに無い銘柄です（取込前に売却済みとみなしました）",
+                )
             )
-        )
     else:
         result.warnings.append(
             CostWarning(
@@ -718,12 +767,17 @@ def reconcile_all(
     lots: Sequence[HoldingSnapshot],
     securities: dict[int, Security],
 ) -> tuple[list[GroupResult], list[CostWarning]]:
-    """台帳全体を突き合わせる。スナップショットに無い銘柄も拾う。"""
+    """台帳全体を突き合わせる。スナップショットに無い銘柄も拾う。
+
+    transactions にはみなし取引（core/implied.py）を混ぜて渡してよい。
+    """
     anchors, warnings = build_anchors(lots, securities)
     by_group: dict[tuple[int, int], list[Transaction]] = {}
     for tx in transactions:
         if tx.security_id is None:
             continue
+        if is_implied(tx) and tx.tx_type is TxType.BUY and tx.unit_price is None:
+            continue    # 単価の判らない買付は、取得原価の上では「取得日不明」のまま残す
         by_group.setdefault((tx.account_id, tx.security_id), []).append(tx)
 
     results: list[GroupResult] = []
@@ -734,7 +788,14 @@ def reconcile_all(
         txs = by_group.get(key)
         if not txs:
             continue
-        results.append(reconcile_group(txs, anchor))
+        result = reconcile_group(txs, anchor)
+        if result.implied and result.coverage is Coverage.UNRECONCILED:
+            # 補った取引のせいで合わなくなるなら使わない（取引履歴だけの結果に戻す）
+            txs = [t for t in txs if not is_implied(t)]
+            if not txs:
+                continue
+            result = reconcile_group(txs, anchor)
+        results.append(result)
 
     latest = max((lot.as_of_date for lot in lots), default=None)
     for key, txs in sorted(by_group.items()):
@@ -743,6 +804,8 @@ def reconcile_all(
         sec = securities.get(key[1])
         if sec is None or latest is None:
             continue
+        if all(is_implied(t) for t in txs):
+            continue    # 今は持っておらず取引履歴も無い。原価として見せるものが無い
         results.append(
             reconcile_closed(
                 txs,
@@ -838,7 +901,7 @@ def quantity_paths(
         incoming = links_into.get(key, [])
         if not txs and not incoming:
             continue
-        path, _status = _group_quantity_path(snaps, _ordered(txs), incoming)
+        path, _status = _group_quantity_path(snaps, in_trade_order(txs), incoming)
         if path is not None:
             out[key] = path
     # スナップショットの無い口座×銘柄。移管で経由しただけの口座（記録の無い
@@ -849,7 +912,7 @@ def quantity_paths(
                 if not _has_transfer(txs, link, TxType.TRANSFER_IN)]
         txs += [_virtual_transfer(link, TxType.TRANSFER_OUT) for link in links_out.get(key, [])
                 if not _has_transfer(txs, link, TxType.TRANSFER_OUT)]
-        path = _closed_group_path(_ordered(txs))
+        path = _closed_group_path(in_trade_order(txs))
         if path is not None:
             out[key] = path
     return out
@@ -959,12 +1022,12 @@ def quantity_path_status(
     ]
     if not snaps:
         # 今は持っていない保有として取引履歴だけで描けるか（買って売り切った等）
-        if txs and _closed_group_path(_ordered(txs)) is not None:
+        if txs and _closed_group_path(in_trade_order(txs)) is not None:
             return "closed"
         return "no_snapshot"
     if not txs:
         return "no_trades"
-    return _group_quantity_path(snaps, _ordered(txs))[1]
+    return _group_quantity_path(snaps, in_trade_order(txs))[1]
 
 
 def _group_quantity_path(
@@ -985,6 +1048,12 @@ def _group_quantity_path(
                 (min(members, key=lambda s: s.as_of_date).quantity for members in lots.values()),
                 ZERO,
             )
+            # 移ってきた数量より多い分のうち、買付とみなした分は前から持っていない
+            held -= sum(
+                (_abs(t.quantity) for t in txs
+                 if is_implied(t) and t.tx_type is TxType.BUY and t.trade_date <= first),
+                ZERO,
+            )
             return _linked_path(held, first, incoming)
         # 自前の取引履歴がある移管先。移管が届いた入庫は呼び出し側で外してあるので、
         # 移管の日に入庫が残っていない移管だけを仮の入庫として足す
@@ -993,7 +1062,7 @@ def _group_quantity_path(
             if link.date < first and not _has_transfer(txs, link, TxType.TRANSFER_IN)
         ]
         if extra:
-            txs = _ordered([*txs, *extra])
+            txs = in_trade_order([*txs, *extra])
 
     # 錨は「その日に約定の無い」最初のスナップショット日。取込の基準日に約定が
     # あると、それがスナップショットに入っているか（夕方の取込）いないか（朝の
@@ -1007,7 +1076,9 @@ def _group_quantity_path(
     # 約定の無い取込日（錨が first より後）があるときだけ材料にする — 買った日に初めて
     # 取り込んだ保有を、翌日以降の取込を錨に「買う前は持っていない」へ戻すため。錨が
     # first のまま（取込がその日だけ）だと、その約定が取込の数量に入っているか決められない
-    if anchor == first and not any(t.trade_date < first for t in txs):
+    # みなし取引はその日の取込から作ったので、必ず取込の数量に入っている
+    if anchor == first and not any(t.trade_date < first or is_implied(t) for t in txs
+                                   if t.trade_date <= first):
         return (None, "no_earlier_trades")
     held = ZERO
     for members in lots.values():
